@@ -3,3 +3,9 @@
 *.db
 test_run/
 processed/
+
+# Track committed 2026 backtest CSVs & public FanDuel salary reference files
+!backtest/
+!backtest/*.csv
+!backtest/fd_salaries/
+!backtest/fd_salaries/*.csv

@@ -2,20 +2,25 @@
 from __future__ import annotations
 
 import warnings
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from pulp import (
-    LpBinary,
     LpMaximize,
     LpProblem,
-    LpStatusOptimal,
     LpVariable,
-    PULP_CBC_CMD,
     lpSum,
+)
+
+from .milp_backend import (
+    add_binary_var,
+    add_continuous_unit_var,
+    get_milp_solver,
+    is_optimal_status,
+    var_is_selected,
 )
 
 SALARY_CAP = 35000
@@ -172,7 +177,7 @@ def _build_base_lp(
     label = f"mlb_lineup_{lineup_index}{tag}"
     prob = LpProblem(label, LpMaximize)
     decision_vars = {
-        idx: LpVariable(f"x{tag}_{idx}", lowBound=0, upBound=1, cat=LpBinary)
+        idx: add_binary_var(prob, f"x{tag}_{idx}")
         for idx in pool.index
     }
 
@@ -246,7 +251,9 @@ def _build_base_lp(
             continue
         player_slot_vars = []
         for slot in eligible_slots:
-            var = LpVariable(f"slot{tag}_{idx}_{slot}", lowBound=0, upBound=1, cat=LpBinary)
+            # Bipartite slot-assignment matrix is totally unimodular given binary decision_vars,
+            # so continuous [0, 1] assignment variables preserve exact integer optimality at ~2x speed.
+            var = add_continuous_unit_var(prob, f"slot{tag}_{idx}_{slot}")
             assignment_vars[(idx, slot)] = var
             player_slot_vars.append(var)
         prob += lpSum(player_slot_vars) == decision_vars[idx]
@@ -304,7 +311,7 @@ def _build_base_lp(
         opp_hitters = pool.index[(pool["team_code"] == opponent_team) & batter_mask]
         if opp_hitters.empty:
             continue
-        prob += lpSum(decision_vars[j] for j in opp_hitters) <= (1 - decision_vars[idx]) * len(opp_hitters)
+        prob += lpSum(decision_vars[j] for j in opp_hitters) <= (1 - decision_vars[idx]) * min(len(opp_hitters), MAX_HITTERS_PER_TEAM)
 
     # FanDuel rule: max 4 hitters from the same team
     for team_code in pool.loc[batter_mask, "team_code"].dropna().unique():
@@ -357,10 +364,12 @@ def _add_stack_constraints(
     The bonus scales with leverage_weight, team score, and slot size — nudging
     the solver toward low-owned, high-run-expectancy teams for stacks.
     """
-    # Only constrain groups with >= 2 batters
-    constrained = [(slot_idx, size) for slot_idx, size in enumerate(stack_template) if size >= 2]
-    if not constrained:
+    # Collapse equal-size slots (e.g. (4, 4) -> {4: 2}, (3, 3, 2) -> {3: 2, 2: 1})
+    # to eliminate branch-and-bound symmetry while guaranteeing distinct teams per stack.
+    size_counts = Counter(min(size, MAX_HITTERS_PER_TEAM) for size in stack_template if size >= 2)
+    if not size_counts:
         return []
+    distinct_sizes = sorted(size_counts.keys(), reverse=True)
 
     type_mask = pool["player_type"].str.lower() == "batter"
     cols = ["team_code", "opponent_code"]
@@ -400,61 +409,57 @@ def _add_stack_constraints(
         team_sum = lpSum(decision_vars[idx] for idx in team_batter_indices[tc])
         slots_for_team = []
 
-        for slot_idx, group_size in constrained:
-            capped_size = min(group_size, MAX_HITTERS_PER_TEAM)
-            if team_batter_count[tc] < capped_size:
-                continue  # team can't fill this slot
-            var = LpVariable(f"assign_{tc}_s{slot_idx}", cat=LpBinary)
-            assign_vars[(tc, slot_idx)] = var
+        for group_size in distinct_sizes:
+            if team_batter_count[tc] < group_size:
+                continue  # team can't fill this stack size
+            var = add_binary_var(prob, f"assign_{tc}_sz{group_size}")
+            assign_vars[(tc, group_size)] = var
             slots_for_team.append(var)
 
-            # If this team is assigned to this slot, enforce >= group_size batters
-            prob += team_sum >= capped_size * var
+            # If this team is assigned to this stack size, enforce >= group_size batters
+            prob += team_sum >= group_size * var
 
-        # Each team can fill at most one slot
+        # Each team can fill at most one stack group
         if len(slots_for_team) > 1:
             prob += lpSum(slots_for_team) <= 1
 
-    # Each slot must be filled by exactly one team
-    for slot_idx, group_size in constrained:
-        slot_vars = [assign_vars[(tc, slot_idx)] for tc in team_codes if (tc, slot_idx) in assign_vars]
-        if slot_vars:
-            prob += lpSum(slot_vars) == 1
+    # Each stack size must be filled by the exact count of distinct teams required
+    for group_size in distinct_sizes:
+        required_count = size_counts[group_size]
+        size_vars = [assign_vars[(tc, group_size)] for tc in team_codes if (tc, group_size) in assign_vars]
+        if len(size_vars) >= required_count:
+            prob += lpSum(size_vars) == required_count
         else:
-            # No team can fill this slot — template is infeasible
+            # Not enough teams can fill this stack size — template is infeasible
             return []
 
     # ── Team leverage bonus ───────────────────────────────────────────────────
     # Add objective bonus for assigning high-leverage teams to stack slots.
-    # Bonus = leverage_weight * team_leverage_score * slot_size * mean_proj
-    # This nudges the solver toward low-owned, high-run-expectancy teams.
+    # Bonus = leverage_weight * team_leverage_score * group_size * mean_proj
     if leverage_weight > 0 and "team_leverage_score" in pool.columns and assign_vars:
         mean_proj = float(pool["proj_fd_mean"].mean()) if "proj_fd_mean" in pool.columns else 35.0
-        # Build per-team leverage score (use the team's own value from any player row)
         team_leverage: Dict[str, float] = {}
         for tc in team_codes:
             idx = team_batter_indices[tc]
             if len(idx) > 0 and "team_leverage_score" in pool.columns:
                 team_leverage[tc] = float(pool.loc[idx[0], "team_leverage_score"])
 
-        slot_size_map = {slot_idx: size for slot_idx, size in constrained}
         bonus_terms = []
-        for (tc, slot_idx), var in assign_vars.items():
+        for (tc, group_size), var in assign_vars.items():
             score = team_leverage.get(tc, 0.0)
-            slot_size = slot_size_map.get(slot_idx, 1)
-            bonus = leverage_weight * score * slot_size * mean_proj
+            bonus = leverage_weight * score * group_size * mean_proj
             if bonus != 0.0:
                 bonus_terms.append(bonus * var)
         if bonus_terms:
             prob.objective += lpSum(bonus_terms)
 
-    # Build stack_details for bring-back (use the primary/largest slot)
-    primary_slot = constrained[0][0]
+    # Build stack_details for bring-back (use the primary/largest stack size)
+    primary_size = distinct_sizes[0]
     for tc in team_codes:
-        if (tc, primary_slot) in assign_vars:
+        if (tc, primary_size) in assign_vars:
             opp = team_meta.loc[tc, "opponent_code"] if tc in team_meta.index else ""
             opp = opp if isinstance(opp, str) else ""
-            stack_details.append((tc, opp, assign_vars[(tc, primary_slot)]))
+            stack_details.append((tc, opp, assign_vars[(tc, primary_size)]))
 
     return stack_details
 
@@ -483,6 +488,7 @@ def generate_lineups(
     ownership_penalty_weight: float = 0.0,
     min_salary: Optional[int] = None,
     min_uniques: int = 1,
+    allow_stack_fallback: bool = True,
 ) -> List[LineupResult]:
     df = dataset.copy()
     df["fd_player_id"] = df["fd_player_id"].astype(str).str.strip()
@@ -555,19 +561,46 @@ def generate_lineups(
             )
             stack_constraints_unavailable = requires_stack_constraints and not stack_info
 
-        # Bring-back constraints (only when stacks applied)
+        # Bring-back constraints (only when stacks applied).
+        # When the primary stack size appears more than once (e.g. (4, 4) or (3, 3, 2)),
+        # select one of the chosen primary-size teams to carry the bring-back so we do not
+        # force every equal-size stack simultaneously to bring back an opponent.
         if bring_back_enabled and stack_info:
             batter_mask = pool["player_type"].str.lower() == "batter"
-            for team_code, opponent_code, stack_var in stack_info:
-                if not opponent_code:
-                    continue
-                opp_indices = pool.index[(pool["team_code"] == opponent_code) & batter_mask]
-                if opp_indices.empty:
-                    continue
-                prob += lpSum(decision_vars[idx] for idx in opp_indices) >= bring_back_count * stack_var
+            primary_count = 1
+            if current_template:
+                sc = Counter(min(size, MAX_HITTERS_PER_TEAM) for size in current_template if size >= 2)
+                if sc:
+                    primary_count = sc[max(sc.keys())]
 
+            if primary_count > 1:
+                bb_vars: List[Tuple[str, str, LpVariable]] = []
+                for team_code, opponent_code, stack_var in stack_info:
+                    if not opponent_code:
+                        continue
+                    opp_indices = pool.index[(pool["team_code"] == opponent_code) & batter_mask]
+                    if opp_indices.empty:
+                        continue
+                    bb_var = add_binary_var(prob, f"bb_{team_code}_{lineup_index}")
+                    prob += bb_var <= stack_var
+                    prob += lpSum(decision_vars[idx] for idx in opp_indices) >= bring_back_count * bb_var
+                    bb_vars.append((team_code, opponent_code, bb_var))
+                if bb_vars:
+                    prob += lpSum(var for _, _, var in bb_vars) == 1
+            else:
+                for team_code, opponent_code, stack_var in stack_info:
+                    if not opponent_code:
+                        continue
+                    opp_indices = pool.index[(pool["team_code"] == opponent_code) & batter_mask]
+                    if opp_indices.empty:
+                        continue
+                    prob += lpSum(decision_vars[idx] for idx in opp_indices) >= bring_back_count * stack_var
+
+        solver = get_milp_solver(msg=False)
         fell_back_to_no_stacks = False
         if stack_constraints_unavailable:
+            if not allow_stack_fallback:
+                break
             warnings.warn(
                 f"Lineup {lineup_index}: stack template {current_template} could not be applied, solving without stacks.",
                 stacklevel=2,
@@ -582,13 +615,15 @@ def generate_lineups(
                 min_salary=min_salary,
                 min_uniques=min_uniques,
             )
-            status = prob.solve(PULP_CBC_CMD(msg=False))
+            status = prob.solve(solver)
             fell_back_to_no_stacks = True
         else:
-            status = prob.solve(PULP_CBC_CMD(msg=False))
+            status = prob.solve(solver)
 
         # Fallback: if stacks made it infeasible, solve without stacks
-        if status != LpStatusOptimal and used_stacks and not fell_back_to_no_stacks:
+        if not is_optimal_status(status) and used_stacks and not fell_back_to_no_stacks:
+            if not allow_stack_fallback:
+                break
             warnings.warn(
                 f"Lineup {lineup_index}: stack template {current_template} infeasible, solving without stacks.",
                 stacklevel=2,
@@ -603,13 +638,13 @@ def generate_lineups(
                 min_salary=min_salary,
                 min_uniques=min_uniques,
             )
-            status = prob.solve(PULP_CBC_CMD(msg=False))
+            status = prob.solve(solver)
             fell_back_to_no_stacks = True
 
-        if status != LpStatusOptimal:
+        if not is_optimal_status(status):
             break
 
-        selected_indices = [idx for idx, var in decision_vars.items() if var.varValue == 1]
+        selected_indices = [idx for idx, var in decision_vars.items() if var_is_selected(var)]
         lineup_df = pool.loc[selected_indices].copy()
         lineup_df = lineup_df.sort_values(by=["player_type", "position"], ascending=[True, True])
 

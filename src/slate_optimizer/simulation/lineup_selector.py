@@ -8,7 +8,14 @@ from typing import Dict, FrozenSet, List, Optional, Set
 
 import numpy as np
 import pandas as pd
-from pulp import LpBinary, LpMaximize, LpProblem, LpStatusOptimal, LpVariable, PULP_CBC_CMD, lpSum
+from pulp import LpMaximize, LpProblem, LpVariable, lpSum
+
+from slate_optimizer.optimizer.milp_backend import (
+    add_binary_var,
+    get_milp_solver,
+    is_optimal_status,
+    var_is_selected,
+)
 
 from .contest_simulator import ContestSimResult, LineupSimResult
 
@@ -315,7 +322,7 @@ def _select_portfolio_ilp(
 
     prob = LpProblem("dfs_portfolio_selection", LpMaximize)
     x = {
-        idx: LpVariable(f"lineup_{idx}", lowBound=0, upBound=1, cat=LpBinary)
+        idx: add_binary_var(prob, f"lineup_{idx}")
         for idx in range(len(candidates))
     }
 
@@ -359,20 +366,20 @@ def _select_portfolio_ilp(
 
     try:
         status = prob.solve(
-            PULP_CBC_CMD(msg=False, timeLimit=max(5, int(time_limit_seconds)))
+            get_milp_solver(msg=False, time_limit=max(5, int(time_limit_seconds)))
         )
     except Exception as exc:  # pragma: no cover - solver availability fallback
         warnings.warn(f"Portfolio optimizer failed; falling back to greedy selection: {exc}", stacklevel=2)
         return None
 
-    if status != LpStatusOptimal:
+    if not is_optimal_status(status):
         warnings.warn(
             "Portfolio optimizer could not satisfy the full constraint set; falling back to greedy selection.",
             stacklevel=2,
         )
         return None
 
-    selected_indices = [idx for idx, var in x.items() if (var.varValue or 0) > 0.5]
+    selected_indices = [idx for idx, var in x.items() if var_is_selected(var)]
     if len(selected_indices) != target:
         return None
     selected_indices.sort(key=lambda idx: objective_scores[idx], reverse=True)

@@ -42,6 +42,10 @@ src/slate_optimizer.egg-info/
 
 # Local generated output archives (large, regenerable)
 outputs/
+output/
+exports/
+ui/frontend/node_modules/
+ui/frontend/dist/
 
 # Claude Code local settings
 .claude/

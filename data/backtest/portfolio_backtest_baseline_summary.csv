@@ -1,0 +1,4 @@
+strategy,slates,total_lineups,total_violations,stacks_dropped,avg_mean_actual,avg_p90_actual,avg_best_actual,avg_ceiling,avg_best_pct_ceiling,avg_mean_pct_ceiling,total_solve_s,ms_per_lineup
+calibrated_config,23,460,0,0,130.73,166.0,184.3,329.85,56.01,39.79,272.33,592.0
+raw_bpp,23,460,0,0,129.26,161.48,177.89,329.85,54.05,39.42,242.24,526.6
+legacy_2026_dashboard,23,460,0,0,129.58,159.55,178.0,329.85,54.08,39.57,160.45,348.8
