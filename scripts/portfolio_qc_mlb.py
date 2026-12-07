@@ -25,8 +25,10 @@ import json
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -82,6 +84,42 @@ def _strip_player_id(token: str) -> str:
     return txt
 
 
+def _parse_qc_now(now_str: Optional[str]) -> Tuple[Optional[datetime], Optional[float]]:
+    if not now_str or not str(now_str).strip():
+        return None, None
+    txt = str(now_str).strip()
+    if ":" in txt and "T" not in txt and "-" not in txt and len(txt) <= 5:
+        hh, mm = txt.split(":", 1)
+        return None, float(int(hh) * 60 + int(mm))
+    dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo("America/New_York"))
+    dt_utc = dt.astimezone(timezone.utc)
+    dt_et = dt_utc.astimezone(ZoneInfo("America/New_York"))
+    return dt_utc, float(dt_et.hour * 60 + dt_et.minute)
+
+
+def _is_qc_rec_locked(rec: Dict, now_utc: Optional[datetime], now_et_min: Optional[float]) -> bool:
+    if now_utc is None and now_et_min is None:
+        return False
+    raw_utc = str(rec.get("game_start_utc", "") or "").strip()
+    if now_utc is not None and raw_utc:
+        try:
+            g_dt = datetime.fromisoformat(raw_utc.replace("Z", "+00:00"))
+            if g_dt.tzinfo is None:
+                g_dt = g_dt.replace(tzinfo=timezone.utc)
+            return g_dt.astimezone(timezone.utc) <= now_utc
+        except ValueError:
+            pass
+    raw_min = rec.get("game_start_minutes")
+    if now_et_min is not None and raw_min is not None and not pd.isna(raw_min):
+        try:
+            return float(raw_min) <= now_et_min
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
 def validate_portfolio_csv(
     upload_csv: Path | str,
     *,
@@ -89,6 +127,7 @@ def validate_portfolio_csv(
     template_csv: Optional[Path | str] = None,
     stances_csv: Optional[Path | str] = None,
     weather_flags_csv: Optional[Path | str] = None,
+    now_str: Optional[str] = None,
     salary_cap: int = 35_000,
     opener_ip_cutoff: float = 2.5,
     short_leash_ip_cutoff: float = 4.5,
@@ -167,6 +206,7 @@ def validate_portfolio_csv(
         pdf, _ = apply_weather_flags_to_dataset(pdf, wflags)
 
     pmap: Dict[str, Dict] = pdf.drop_duplicates("fd_player_id").set_index("fd_player_id").to_dict("index")
+    now_utc, now_et_min = _parse_qc_now(now_str)
 
     # Walk rows checking blank-row gaps before final entry row
     seen_blank_before_entry = False
@@ -276,8 +316,11 @@ def validate_portfolio_csv(
             elif p_ip < short_leash_ip_cutoff:
                 short_leash_used.add(f"{p_rec.get('full_name')} ({p_ip:.2f} IP)")
 
-        # Weather, injury, confirmed-lineup, and stance-ban checks
-        for pid, rec in zip(pids, recs):
+        # Weather, injury, confirmed-lineup, and stance-ban checks (skipping lock-immutable slots when --now is set)
+        locked_flags = [_is_qc_rec_locked(r, now_utc, now_et_min) for r in recs]
+        for s_i, (pid, rec) in enumerate(zip(pids, recs)):
+            if locked_flags[s_i]:
+                continue
             role = str(rec.get("player_type", "")).lower()
             wflag = str(rec.get("weather_flag", "GREEN") or "GREEN").upper()
             if wflag == "RED_PPD":
@@ -305,23 +348,58 @@ def validate_portfolio_csv(
                     f"Entry {entry_id}: stance-banned player included ({rec.get('full_name')})."
                 )
 
-        # Latest-start UTIL invariant check (when hitters have distinct start times)
-        h_starts = [_start_time_sort_key(r) for r in h_recs]
-        if any(s is not None for s in h_starts) and len({s for s in h_starts if s is not None}) >= 2:
-            util_start = _start_time_sort_key(recs[8])
-            # Compute optimal latest-start legal UTIL via _lineup_to_row
-            lu_df = pd.DataFrame([{**pmap[pid], "fd_player_id": pid} for pid in pids])
-            try:
-                opt_row = _lineup_to_row(lu_df, enforce_latest_util=True)
-                opt_util_start = _start_time_sort_key(pmap[opt_row[8]])
-                if opt_util_start is not None and (util_start is None or util_start < opt_util_start):
-                    report.hard_violations.append(
-                        f"Entry {entry_id}: latest-start UTIL violated "
-                        f"(UTIL={recs[8].get('full_name')} start={util_start}, "
-                        f"legal later hitter={pmap[opt_row[8]].get('full_name')} start={opt_util_start})."
-                    )
-            except ValueError:
-                pass
+        # Latest-start UTIL invariant check (respecting locked slots when --now is set!)
+        if not locked_flags[8]:
+            unlocked_h_slots = [s for s in range(1, 9) if not locked_flags[s]]
+            unlocked_h_recs = [recs[s] for s in unlocked_h_slots]
+            h_starts = [_start_time_sort_key(r) for r in unlocked_h_recs]
+            if any(s is not None for s in h_starts) and len({s for s in h_starts if s is not None}) >= 2:
+                util_start = _start_time_sort_key(recs[8])
+                if not any(locked_flags):
+                    lu_df = pd.DataFrame([{**pmap[pid], "fd_player_id": pid} for pid in pids])
+                    try:
+                        opt_row = _lineup_to_row(lu_df, enforce_latest_util=True)
+                        opt_util_start = _start_time_sort_key(pmap[opt_row[8]])
+                        if opt_util_start is not None and (util_start is None or util_start < opt_util_start):
+                            report.hard_violations.append(
+                                f"Entry {entry_id}: latest-start UTIL violated "
+                                f"(UTIL={recs[8].get('full_name')} start={util_start}, "
+                                f"legal later hitter={pmap[opt_row[8]].get('full_name')} start={opt_util_start})."
+                            )
+                    except ValueError:
+                        pass
+                else:
+                    # Partial lock: check if a strictly later unlocked hitter can legally swap into UTIL
+                    # while remaining unlocked hitters fill the remaining unlocked positional slots.
+                    non_util_unlocked = [s for s in unlocked_h_slots if s != 8]
+                    unlocked_pids = [pids[s] for s in unlocked_h_slots]
+
+                    def _fits_u(pid_u: str, s_idx: int) -> bool:
+                        rr = pmap[pid_u]
+                        rp = str(rr.get("roster_position", "") or "").strip()
+                        pp = str(rr.get("position", "") or "").strip()
+                        ep = rp if rp and rp.upper() not in ("", "NAN", "NONE") else pp
+                        return bool(set(_parse_positions(ep)) & SLOT_REQ_TOKENS[s_idx][1])
+
+                    def _can_fill(rem_p: List[str], sls: List[int]) -> bool:
+                        if not sls:
+                            return True
+                        s0 = sls[0]
+                        for i_p, p0 in enumerate(rem_p):
+                            if _fits_u(p0, s0) and _can_fill(rem_p[:i_p] + rem_p[i_p + 1 :], sls[1:]):
+                                return True
+                        return False
+
+                    for u_pid in unlocked_pids:
+                        st_u = _start_time_sort_key(pmap[u_pid])
+                        if st_u is not None and (util_start is None or st_u > util_start):
+                            if _can_fill([p for p in unlocked_pids if p != u_pid], non_util_unlocked):
+                                report.hard_violations.append(
+                                    f"Entry {entry_id}: latest-start UTIL violated among unlocked slots "
+                                    f"(UTIL={recs[8].get('full_name')} start={util_start}, "
+                                    f"legal later unlocked hitter={pmap[u_pid].get('full_name')} start={st_u})."
+                                )
+                                break
 
     # Check stance max exposure caps across the full book
     if report.total_entry_rows > 0 and matched_stances:
@@ -359,6 +437,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--template-csv", type=Path, default=None, help="Optional source FanDuel template for exact integrity check.")
     ap.add_argument("--stances", type=Path, default=None, help="Optional stances_YYYY-MM-DD.csv.")
     ap.add_argument("--weather-flags", type=Path, default=None, help="Optional weather_flags_YYYY-MM-DD.csv.")
+    ap.add_argument("--now", default=None, help="Optional lock cutoff timestamp (ISO-8601 or HH:MM ET) for post-lock QC.")
     ap.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = ap.parse_args(argv)
 
@@ -369,6 +448,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         template_csv=args.template_csv,
         stances_csv=args.stances,
         weather_flags_csv=args.weather_flags,
+        now_str=args.now,
     )
 
     if args.json:

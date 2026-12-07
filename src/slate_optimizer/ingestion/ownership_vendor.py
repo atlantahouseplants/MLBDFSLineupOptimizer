@@ -73,6 +73,7 @@ class VendorOwnershipImportResult:
     fallback_filled: int
     coverage_ratio: float
     unmatched_vendor_names: List[str] = field(default_factory=list)
+    matched_player_ids: set[str] = field(default_factory=set)
 
 
 def _norm_header(name: str) -> str:
@@ -208,6 +209,7 @@ def import_vendor_ownership(
 
     resolved: Dict[str, float] = {}
     matched_cnames: set[str] = set()
+    matched_pids: set[str] = set()
     vendor_matched = 0
 
     for pid in target_ids:
@@ -229,6 +231,7 @@ def import_vendor_ownership(
         if val is not None:
             resolved[pid] = float(val)
             vendor_matched += 1
+            matched_pids.add(pid)
             if cname:
                 matched_cnames.add(cname)
         else:
@@ -263,6 +266,7 @@ def import_vendor_ownership(
         fallback_filled=total - vendor_matched,
         coverage_ratio=float(vendor_matched / total) if total > 0 else 0.0,
         unmatched_vendor_names=unmatched_vendor,
+        matched_player_ids=matched_pids,
     )
 
 

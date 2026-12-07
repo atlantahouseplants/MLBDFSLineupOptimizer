@@ -10,6 +10,8 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
+from slate_optimizer.ingestion.text_utils import canonicalize_string
+
 
 @dataclass
 class FieldDuplicationProfile:
@@ -73,7 +75,13 @@ def learn_field_duplication_profile(
 def extract_contest_lineup_players(contest_df: pd.DataFrame) -> pd.DataFrame:
     if contest_df is None or contest_df.empty:
         return pd.DataFrame(columns=["row_id", "players", "signature"])
-    player_cols = _player_columns(contest_df.columns)
+    lineup_cols = [c for c in contest_df.columns if _normalize_col(c) in {"lineup", "lineup_players", "roster"}]
+    player_cols = lineup_cols if lineup_cols else _player_columns(contest_df.columns)
+    fallback_cols = [
+        c
+        for c in contest_df.columns
+        if not any(skip in _normalize_col(c) for skip in ("entry_name", "entryname", "username", "user", "owner", "rank", "score", "points", "entry_id", "entryid", "time"))
+    ]
     rows = []
     for idx, row in contest_df.iterrows():
         players: list[str] = []
@@ -81,8 +89,8 @@ def extract_contest_lineup_players(contest_df: pd.DataFrame) -> pd.DataFrame:
             for col in player_cols:
                 players.extend(_split_player_cell(row.get(col)))
         else:
-            for value in row.tolist():
-                players.extend(_split_player_cell(value))
+            for col in fallback_cols:
+                players.extend(_split_player_cell(row.get(col)))
         players = [_canonical_player_name(player) for player in players if _canonical_player_name(player)]
         players = sorted(set(players))
         if len(players) >= 6:
@@ -121,10 +129,19 @@ def compute_actual_ownership(
     if optimizer_df is not None and not optimizer_df.empty and "full_name" in optimizer_df.columns:
         meta = optimizer_df[["full_name"] + (["fd_player_id"] if "fd_player_id" in optimizer_df.columns else [])].copy()
         meta["_name"] = meta["full_name"].astype(str).map(_canonical_player_name)
+        meta["_compact"] = meta["_name"].str.replace(" ", "", regex=False)
         meta = meta[meta["_name"] != ""].drop_duplicates("_name")
-        ownership = ownership.merge(meta, on="_name", how="left")
+        ownership["_compact"] = ownership["_name"].str.replace(" ", "", regex=False)
+        ownership = ownership.merge(meta.drop(columns=["_compact"]), on="_name", how="left")
+        # Secondary compact-key match resolves "J.P. Crawford" vs "J P Crawford" / "Pete Crow-Armstrong" vs "Pete Crow Armstrong"
+        if "fd_player_id" in meta.columns and ownership["fd_player_id"].isna().any():
+            compact_id_map = meta.drop_duplicates("_compact").set_index("_compact")["fd_player_id"].to_dict()
+            compact_name_map = meta.drop_duplicates("_compact").set_index("_compact")["full_name"].to_dict()
+            miss = ownership["fd_player_id"].isna()
+            ownership.loc[miss, "fd_player_id"] = ownership.loc[miss, "_compact"].map(compact_id_map)
+            ownership.loc[miss, "full_name"] = ownership.loc[miss, "_compact"].map(compact_name_map)
         ownership["player_name"] = ownership["full_name"].fillna(ownership["_name"])
-        ownership = ownership.drop(columns=[col for col in ("full_name",) if col in ownership.columns])
+        ownership = ownership.drop(columns=[col for col in ("full_name", "_compact") if col in ownership.columns])
     else:
         ownership["player_name"] = ownership["_name"]
 
@@ -269,12 +286,28 @@ def _player_columns(columns: Iterable) -> list[str]:
     return result
 
 
+_FD_LINEUP_ORDERED_RE = re.compile(
+    r"^P\s+(.+?)\s+C/1B\s+(.+?)\s+2B\s+(.+?)\s+3B\s+(.+?)\s+SS\s+(.+?)\s+"
+    r"OF\s+(.+?)\s+OF\s+(.+?)\s+OF\s+(.+?)\s+UTIL\s+(.+?)$"
+)
+_FD_LINEUP_SLOT_RE = re.compile(r"(?:^|\s)(?:P|C/1B|2B|3B|SS|OF|UTIL)\s+")
+
+
 def _split_player_cell(value) -> list[str]:
     if value is None or (isinstance(value, float) and np.isnan(value)):
         return []
     text = str(value).strip()
     if not text or text.lower() in {"nan", "none"}:
         return []
+    # Desktop FanDuel contest standings "Lineup" string:
+    # Match strictly in exact 9-slot order so player initials (e.g. "J P Crawford") are NEVER split!
+    m = _FD_LINEUP_ORDERED_RE.match(text)
+    if m:
+        return [g.strip() for g in m.groups() if g and g.strip()]
+    if text.startswith("P ") and " UTIL " in text:
+        parts = [p.strip() for p in _FD_LINEUP_SLOT_RE.split(text) if p.strip()]
+        if len(parts) >= 6:
+            return parts
     pieces = re.split(r"[|;/]", text)
     if len(pieces) == 1 and "," in text and len(text.split(",")) >= 6:
         pieces = text.split(",")
@@ -284,11 +317,10 @@ def _split_player_cell(value) -> list[str]:
 def _canonical_player_name(value: str) -> str:
     text = re.sub(r"\([^)]*\)", "", str(value))
     text = re.sub(r"\$?\d+(?:\.\d+)?%?", "", text)
-    text = re.sub(r"[^a-zA-Z .'\\-]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip().lower()
-    if len(text) < 3 or text in {"p", "of", "util"}:
+    canon = canonicalize_string(text)
+    if len(canon) < 3 or canon in {"p", "of", "util"}:
         return ""
-    return text
+    return canon
 
 
 def _normalize_col(value) -> str:
