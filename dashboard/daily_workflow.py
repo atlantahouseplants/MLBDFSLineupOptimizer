@@ -7683,6 +7683,11 @@ def _render_backtest_dashboard() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="MLB Daily Workflow", layout="wide")
+    st.warning(
+        "DEPRECATED LEGACY UI: `dashboard/daily_workflow.py` has been superseded by the 2027 MLB Command Center "
+        "(`http://127.0.0.1:8766`, launch via `./ui/start.sh`) and the canonical CLI pipeline `scripts/run_mlb_slate.py`. "
+        "This Streamlit workflow is retained read-only for historical reference only."
+    )
     current_step = _sidebar_navigation()
 
     if current_step.startswith("1"):

@@ -44,8 +44,11 @@ src/slate_optimizer.egg-info/
 outputs/
 output/
 exports/
+data/*.db-shm
+data/*.db-wal
 ui/frontend/node_modules/
 ui/frontend/dist/
+*.tsbuildinfo
 
 # Claude Code local settings
 .claude/

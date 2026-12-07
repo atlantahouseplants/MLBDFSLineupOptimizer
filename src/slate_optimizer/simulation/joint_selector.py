@@ -342,25 +342,25 @@ def _select_sleeve_core(
                 narrowed[top_order] = True
                 cand_allowed = narrowed
 
-    # Prepare payout matrix in dollars on GPU (RTX 5070) or CPU for ultra-fast marginal E[log(B+W)]
+    # Prepare payout matrix in dollars on GPU (RTX 5070) or CPU in (C, S) row-major layout
+    # for coalesced contiguous candidate slicing during marginal E[log(B+W)] scoring.
     dev = resolve_device(config.device) if use_joint_utility else torch.device("cpu")
-    d_dollars_t: Optional[torch.Tensor] = None
+    d_dollars_T: Optional[torch.Tensor] = None
     w_dollars_t: Optional[torch.Tensor] = None
     if use_joint_utility:
-        d_dollars_t = torch.as_tensor(
-            payout_matrix_mult.astype(np.float32) * np.float32(fee),
-            dtype=torch.float32,
-            device=dev,
-        )
+        pm_f32 = payout_matrix_mult if payout_matrix_mult.dtype == np.float32 else payout_matrix_mult.astype(np.float32)
+        d_dollars_T = torch.from_numpy(pm_f32).to(device=dev, non_blocking=False).T.contiguous()
+        d_dollars_T.mul_(float(fee))
         w_dollars_t = torch.zeros((n_draws,), dtype=torch.float32, device=dev)
 
-    # Active tracking state
+    # Active tracking state (incremental max_ov_so_far avoids O(t * C * P) matmuls per step)
     selected: List[int] = []
     chosen_mask = np.zeros(n_cand, dtype=bool)
     p_counts = np.zeros(n_players, dtype=np.int64)
     st_counts = np.zeros(len(uniq_stack_teams), dtype=np.int64)
     max_overlap_allowed = 9 - max(1, int(config.min_uniques))
     mem_i16 = membership.astype(np.int16)
+    max_ov_so_far = np.zeros(n_cand, dtype=np.int16)
 
     # Build stance floor targets
     floor_targets: List[Tuple[int, int]] = []
@@ -389,34 +389,29 @@ def _select_sleeve_core(
             mask &= ~np.isin(cand_st_id, full_st)
         if not np.any(mask) or not selected or cur_max_ov >= 8:
             return mask
-        # Min-uniques check vs already-selected lineups
-        feas_idx = np.flatnonzero(mask)
-        sel_m = mem_i16[selected]  # (t, P)
-        ov = mem_i16[feas_idx] @ sel_m.T  # (F, t)
-        ok_ov = ov.max(axis=1) <= cur_max_ov
-        out_m = np.zeros(n_cand, dtype=bool)
-        out_m[feas_idx[ok_ov]] = True
-        return out_m
+        # O(C) min-uniques check via incrementally maintained max_ov_so_far
+        mask &= max_ov_so_far <= cur_max_ov
+        return mask
 
     def _pick_best(feas_indices: np.ndarray) -> int:
         if len(feas_indices) == 1:
             return int(feas_indices[0])
-        if not use_joint_utility or d_dollars_t is None or w_dollars_t is None:
+        if not use_joint_utility or d_dollars_T is None or w_dollars_t is None:
             # Pure OOS-EV selection
             best_pos = int(np.argmax(oos_arr[feas_indices]))
             return int(feas_indices[best_pos])
-        # Exact marginal E[log(B_dollars + W_dollars + D[:, feas])] on RTX 5070 / CPU
+        # Exact marginal E[log(B_dollars + W_dollars + D[feas, :])] on RTX 5070 / CPU
         with torch.no_grad():
             f_t = torch.as_tensor(feas_indices, dtype=torch.long, device=dev)
-            base_w = (float(b_dollars) + w_dollars_t).unsqueeze(1)  # (S, 1)
-            # Evaluate in column blocks to keep peak VRAM tiny (< 150 MB)
+            base_w = (float(b_dollars) + w_dollars_t).unsqueeze(0)  # (1, S)
+            # Evaluate in row blocks over contiguous (C, S) tensor
             best_score = -float("inf")
             best_cand = int(feas_indices[0])
             block = 1024
             for st in range(0, len(feas_indices), block):
                 sub_idx = f_t[st : st + block]
-                d_sub = d_dollars_t[:, sub_idx]  # (S, blk)
-                u_vals = torch.log(torch.clamp(base_w + d_sub, min=1e-9)).mean(dim=0)
+                d_sub = d_dollars_T[sub_idx]  # (blk, S)
+                u_vals = torch.log(torch.clamp(base_w + d_sub, min=1e-9)).mean(dim=1)
                 top_v, top_i = torch.max(u_vals, dim=0)
                 tv = float(top_v.item())
                 if tv > best_score:
@@ -429,8 +424,11 @@ def _select_sleeve_core(
         chosen_mask[c_idx] = True
         p_counts[lineups_idx[c_idx]] += 1
         st_counts[cand_st_id[c_idx]] += 1
-        if use_joint_utility and d_dollars_t is not None and w_dollars_t is not None:
-            w_dollars_t.add_(d_dollars_t[:, c_idx])
+        # Incrementally update pairwise overlap ceiling in O(C * 9)
+        ov_new = membership[:, lineups_idx[c_idx]].sum(axis=1, dtype=np.int16)
+        np.maximum(max_ov_so_far, ov_new, out=max_ov_so_far)
+        if use_joint_utility and d_dollars_T is not None and w_dollars_t is not None:
+            w_dollars_t.add_(d_dollars_T[c_idx])
 
     # Phase 1: Satisfy stance minimum exposure floors first
     for pi, req_cnt in floor_targets:

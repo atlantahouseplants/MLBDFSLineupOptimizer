@@ -488,6 +488,65 @@ def run_canonical_mlb_slate(
     players_out_path = out_dir / f"players_{slate_date}.csv"
     players_df.to_csv(players_out_path, index=False)
 
+    # Persist GPU-scored candidate pool + float32 payout matrices with exact alignment keys
+    # so the MLB Command Center UI (<2s Re-Balancer & Stress Tester) verifies 1:1 row/key parity on load.
+    elig_pids = elig_df["fd_player_id"].astype(str).to_numpy()
+    pool_rows: List[Dict[str, object]] = []
+    lineup_keys: List[str] = []
+    ens_res = sim_res["ensemble"]
+    oos_res = sim_res["oos"]
+    for ci in range(cand_n_eff):
+        lu = cand_lineups_eff[ci]
+        p_id, prim_st = lineup_pitcher_and_primary_stack(lu)
+        p_rows = lu.dataframe[lu.dataframe["player_type"].str.lower() == "pitcher"]
+        p_name = str(p_rows.iloc[0]["full_name"]) if not p_rows.empty else ""
+        slots = _lineup_to_row(lu.dataframe, enforce_latest_util=True, id_to_token=id_to_token)
+        lkey = "|".join(sorted(elig_pids[cand_idx_eff[ci]].tolist()))
+        lineup_keys.append(lkey)
+        pool_rows.append(
+            {
+                "cand_idx": ci,
+                "lineup_key": lkey,
+                "P": slots[0],
+                "C/1B": slots[1],
+                "2B": slots[2],
+                "3B": slots[3],
+                "SS": slots[4],
+                "OF1": slots[5],
+                "OF2": slots[6],
+                "OF3": slots[7],
+                "UTIL": slots[8],
+                "salary": lu.total_salary,
+                "proj_mean": round(lu.total_projection, 2),
+                "pitcher_id": p_id,
+                "pitcher_name": p_name,
+                "primary_stack": prim_st,
+                "win_pct": round(float(ens_res["win_pct"][ci]), 5),
+                "top1_pct": round(float(ens_res["top1_pct"][ci]), 4),
+                "cash21_pct": round(float(ens_res["cash21_pct"][ci]), 4),
+                "ev_nickel_150": round(float(ens_res["ev_nickel_150"][ci]), 5),
+                "ev_quarter_150": round(float(ens_res["ev_quarter_150"][ci]), 5),
+                "ev_small_mid_gpp": round(float(ens_res["ev_small_mid_gpp"][ci]), 5),
+                "ev_se_20max": round(float(ens_res["ev_se_20max"][ci]), 5),
+                "oos_ev_nickel_150": round(float(oos_res.ev_nickel_150[ci]), 5),
+                "oos_ev_quarter_150": round(float(oos_res.ev_quarter_150[ci]), 5),
+                "oos_ev_small_mid_gpp": round(float(oos_res.ev_small_mid_gpp[ci]), 5),
+                "oos_ev_se_20max": round(float(oos_res.ev_se_20max[ci]), 5),
+            }
+        )
+    pool_out_path = out_dir / f"pool_{slate_date}.csv"
+    pd.DataFrame(pool_rows).to_csv(pool_out_path, index=False)
+
+    sim_npz_path = out_dir / f"sim_matrices_{slate_date}.npz"
+    npz_payload: Dict[str, np.ndarray] = {
+        "lineup_keys": np.asarray(lineup_keys, dtype="U256"),
+        "cand_player_idx": cand_idx_eff.astype(np.int32),
+        "player_ids": elig_pids.astype("U64"),
+    }
+    for curve_name, mat in sim_res["payout_matrices"].items():
+        npz_payload[f"payout_{curve_name}"] = mat.astype(np.float32)
+    np.savez_compressed(sim_npz_path, **npz_payload)
+
     # 6. HARD QC VALIDATOR GATE (portfolio_qc_mlb)
     qc_report = validate_portfolio_csv(
         upload_path,

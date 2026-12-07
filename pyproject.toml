@@ -39,5 +39,5 @@ dev = [
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "ui/backend/tests"]
 addopts = "-ra"
