@@ -18,6 +18,22 @@ from .correlation import CorrelationConfig, CorrelationModel, build_correlation_
 from .distributions import PlayerDistribution, fit_player_distributions
 from .duplication import DuplicationEstimate, estimate_duplication_dict, estimate_lineup_duplication
 from .field_simulator import FieldQualityMix, FieldRealismProfile, SimulatedField, simulate_field
+from .field_generator_fast import (
+    CANONICAL_FIELD_TIERS,
+    FastFieldResult,
+    MLBFieldTierProfile,
+    check_field_too_weak,
+    generate_mlb_field_fast,
+    load_field_tier_profile,
+)
+from .gpu_kernel import (
+    CANONICAL_MLB_CURVE_SPECS,
+    MLBContestSimResult,
+    build_mlb_game_specs,
+    run_mlb_ensemble_gpu,
+    score_mlb_contest_cpu_reference,
+    score_mlb_contest_torch,
+)
 from .field_learning import (
     FieldDuplicationProfile,
     compute_actual_ownership,
@@ -70,6 +86,18 @@ __all__ = [
     "FieldQualityMix",
     "FieldRealismProfile",
     "simulate_field",
+    "CANONICAL_FIELD_TIERS",
+    "FastFieldResult",
+    "MLBFieldTierProfile",
+    "check_field_too_weak",
+    "generate_mlb_field_fast",
+    "load_field_tier_profile",
+    "CANONICAL_MLB_CURVE_SPECS",
+    "MLBContestSimResult",
+    "build_mlb_game_specs",
+    "run_mlb_ensemble_gpu",
+    "score_mlb_contest_cpu_reference",
+    "score_mlb_contest_torch",
     "FieldDuplicationProfile",
     "compute_actual_ownership",
     "extract_contest_lineup_players",

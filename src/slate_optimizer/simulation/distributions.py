@@ -52,6 +52,13 @@ class PlayerDistribution:
     # truncated_normal only: score range (legacy model: 0 to +infinity).
     lower_bound: float = 0.0
     upper_bound: float = float("inf")
+    # hurdle_gamma upper tail cap (inf disables capping) and positive rescaling factor
+    # so mean(dist) stays anchored on proj_mean when the right tail is capped.
+    upper_cap: float = float("inf")
+    pos_cap_scale: float = 1.0
+    # Pitcher role metadata ("opener" | "short_leash" | "starter" | "")
+    pitcher_role: str = ""
+    is_opener: bool = False
 
     def _lognormal(self):
         return lognorm(s=self.sigma, scale=math.exp(self.mu), loc=self.shift)
@@ -85,6 +92,10 @@ class PlayerDistribution:
             p_zero = min(max(self.p_zero, 0.0), 1.0 - 1e-9)
             inner = np.clip((qs - p_zero) / (1.0 - p_zero), 1e-9, 1 - 1e-9)
             positive = self.shift + gamma_dist.ppf(inner, a=self.gamma_shape, scale=self.gamma_scale)
+            if math.isfinite(self.upper_cap):
+                positive = np.minimum(positive, self.upper_cap)
+                if self.pos_cap_scale != 1.0:
+                    positive = self.shift + (positive - self.shift) * self.pos_cap_scale
             return np.where(qs <= p_zero, 0.0, positive)
         if self.dist_type == "lognormal":
             dist = self._lognormal()
@@ -209,13 +220,18 @@ def _fit_calibrated_distributions(
         full_name = str(record.get("full_name", ""))
         is_pitcher = str(record.get("player_type", "batter")).lower() == "pitcher"
         if is_pitcher:
-            sigma = calibration.pitcher_sd(mean, volatility_scale)
-            lower = float(calibration.pitcher_lower_bound)
-            upper = mean + float(calibration.pitcher_upper_sd) * sigma
+            raw_ip = record.get("bpp_innings")
+            try:
+                bpp_ip = float(raw_ip) if raw_ip not in (None, "") and math.isfinite(float(raw_ip)) else None
+            except (TypeError, ValueError):
+                bpp_ip = None
+            sigma, lower, upper, role = calibration.pitcher_parameters(
+                mean, volatility_scale=volatility_scale, bpp_innings=bpp_ip
+            )
             # Cutting the tails moves the mean a little; shift the centre
             # so the simulated mean still equals the projection.
             centre = mean
-            for _ in range(3):
+            for _ in range(4):
                 a = (lower - centre) / sigma
                 b = (upper - centre) / sigma
                 centre += mean - float(truncnorm.mean(a, b, loc=centre, scale=sigma))
@@ -235,9 +251,38 @@ def _fit_calibrated_distributions(
                 bust_rate=0.0,
                 lower_bound=lower,
                 upper_bound=upper,
+                pitcher_role=role,
+                is_opener=(role == "opener"),
             )
         else:
-            p_zero, shape, scale, shift = calibration.hitter_parameters(mean, volatility_scale)
+            def _opt_float(val: object) -> Optional[float]:
+                if val in (None, ""):
+                    return None
+                try:
+                    f = float(val)
+                    return f if math.isfinite(f) and f > 0.0 else None
+                except (TypeError, ValueError):
+                    return None
+
+            hit_prob = _opt_float(record.get("bpp_hit_probability"))
+            hr_prob = _opt_float(record.get("bpp_home_run_probability"))
+            p_zero, shape, scale, shift = calibration.hitter_parameters(
+                mean, volatility_scale=volatility_scale, hit_prob=hit_prob, hr_prob=hr_prob
+            )
+            upper_cap = calibration.hitter_upper_cap(
+                mean, volatility_scale=volatility_scale, hit_prob=hit_prob, hr_prob=hr_prob
+            )
+            # Compute tiny mean-restoring scale factor when upper_cap clips the far right tail
+            pos_cap_scale = 1.0
+            if math.isfinite(upper_cap) and mean > 0.0 and p_zero < 0.995:
+                grid = np.linspace(0.005, 0.995, 199)
+                raw_pos = shift + gamma_dist.ppf(grid, a=shape, scale=scale)
+                capped_pos = np.minimum(raw_pos, upper_cap)
+                target_pos_mean = mean / (1.0 - p_zero)
+                capped_excess = float(np.mean(capped_pos)) - shift
+                if capped_excess > 1e-6 and target_pos_mean > shift:
+                    pos_cap_scale = float(np.clip((target_pos_mean - shift) / capped_excess, 0.95, 1.15))
+
             dist = PlayerDistribution(
                 fd_player_id=player_id,
                 full_name=full_name,
@@ -255,6 +300,8 @@ def _fit_calibrated_distributions(
                 p_zero=p_zero,
                 gamma_shape=shape,
                 gamma_scale=scale,
+                upper_cap=upper_cap,
+                pos_cap_scale=pos_cap_scale,
             )
             floor, median, ceiling = (float(v) for v in dist.ppf(np.array([0.10, 0.50, 0.90])))
             dist = PlayerDistribution(**{**dist.__dict__, "proj_floor": floor, "proj_median": median, "proj_ceiling": ceiling})

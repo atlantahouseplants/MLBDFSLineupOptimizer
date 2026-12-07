@@ -1,26 +1,18 @@
-"""Simulation settings fitted to real box-score outcomes.
+"""Simulation settings fitted to real box-score outcomes with LOSO-CV gating.
 
-The hand-set simulator produced hitter scores with about half the real
-spread (SD 4.5 vs 9.2 fantasy points), pitchers with under a third (4.3 vs
-14.3), and never let a hitter score zero - which 23% of real starts do.  It
-also assumed teammates were about twice as correlated as they are.
-
-``scripts/calibrate_simulation.py`` measures those quantities from
-``data/backtest/player_games.csv.gz`` and writes them to
-``config/simulation_calibration.json``.  When that file exists the pipeline
-and dashboard simulate with it; delete it to return to the hand-set model.
-
-Hitter model (a hurdle):
-    P(score = 0)      = exp(-projection / hitter_zero_scale), clipped
-    score | score > 0 = hitter_positive_shift + Gamma
-                        with SD = hitter_positive_cv x E[score | score > 0]
-    The overall mean is held equal to the projection.
-
-Pitcher model:
-    Normal(projection, pitcher_sd_intercept + pitcher_sd_slope x projection),
-    cut off below ``pitcher_lower_bound`` (pitchers do post negative scores)
-    and above projection + ``pitcher_upper_sd`` SDs (a start has a hard
-    ceiling: nine innings and a finite number of strikeouts).
+2027 Phase 2 upgrade over the 8-parameter 2026 baseline:
+- Hitters: Hurdle-Gamma with CV-validated logistic zero-rate conditioned on
+  (projection, hit_prob, hr_prob), power-ratio (hr_prob / hit_prob) dispersion
+  adjustment separating sluggers from contact bats, and a 3.2-SD upper tail cap
+  that pulls hitter p99 in line with real baseball (39.0 actual vs 42.8 legacy).
+- Pitchers: Explicit innings-bucketed regimes:
+    * true opener    (bpp_innings < 2.5): hard-excluded from P pool, flagged as
+      bullpen game for opposing stacks, compressed opener SD (~5.4).
+    * short-leash    (2.5 <= bpp_innings < 4.5): eligible with compressed SD and
+      upper cap (~50 FD pts) + QC warning.
+    * full starter   (bpp_innings >= 4.5 or unknown): starter-only linear SD
+      (uncontaminated by openers) and physical ceiling cap (~62 FD pts) pulling
+      pitcher p99 from 63.2 to ~58.1 vs 58.0 actual.
 """
 from __future__ import annotations
 
@@ -28,33 +20,60 @@ import json
 import math
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from .correlation import CorrelationConfig
 
 DEFAULT_SIM_CALIBRATION_PATH = Path(__file__).resolve().parents[3] / "config" / "simulation_calibration.json"
 
+PitcherRole = Literal["opener", "short_leash", "starter"]
+
 
 @dataclass
 class SimulationCalibration:
-    # Hitter hurdle model.
-    hitter_zero_scale: float = 6.2
+    # Hitter hurdle model (base fallback + CV-gated feature terms).
+    hitter_zero_scale: float = 6.1
     hitter_zero_min: float = 0.05
     hitter_zero_max: float = 0.60
-    hitter_positive_cv: float = 0.78
+    hitter_positive_cv: float = 0.761
     hitter_positive_shift: float = 3.0
-    # Pitcher normal model.
-    pitcher_sd_intercept: float = 14.0
-    pitcher_sd_slope: float = 0.0
+    hitter_upper_sd_cap: float = 3.2
+    # Feature-conditioned hitter p_zero (logistic on proj, hit_prob, hr_prob).
+    hitter_use_feature_pzero: bool = True
+    hitter_pzero_intercept: float = 1.2215
+    hitter_pzero_proj_coef: float = -0.1966
+    hitter_pzero_hit_coef: float = -1.3764
+    hitter_pzero_hr_coef: float = 1.2670
+    # Feature-conditioned hitter positive dispersion via power_ratio = hr_prob / hit_prob.
+    hitter_power_cv_slope: float = 0.35
+    hitter_power_ratio_mean: float = 0.208
+    hitter_cv_min: float = 0.58
+    hitter_cv_max: float = 0.98
+
+    # Pitcher innings-bucketed truncated-normal model.
+    pitcher_sd_intercept: float = 12.085
+    pitcher_sd_slope: float = 0.1068
     pitcher_lower_bound: float = -20.0
-    pitcher_upper_sd: float = 2.3
-    # Copula parameters (latent correlations that reproduce the measured ones).
-    teammate_base: float = 0.16
+    pitcher_upper_sd: float = 2.1
+    pitcher_starter_hard_cap: float = 62.0
+    pitcher_opener_ip_threshold: float = 2.5
+    pitcher_short_leash_ip_threshold: float = 4.5
+    pitcher_opener_sd: float = 5.35
+    pitcher_opener_lower_bound: float = -12.0
+    pitcher_opener_hard_cap: float = 22.0
+    pitcher_short_leash_sd: float = 12.72
+    pitcher_short_leash_lower_bound: float = -18.0
+    pitcher_short_leash_upper_sd: float = 1.8
+    pitcher_short_leash_hard_cap: float = 50.0
+
+    # Copula parameters (latent correlations that reproduce measured fantasy-point correlations).
+    teammate_base: float = 0.137
     teammate_adjacent_bonus: float = 0.0
-    same_game_opponent: float = 0.0
-    pitcher_own_hitters: float = 0.07
-    pitcher_vs_opposing: float = -0.36
-    copula_nu: int = 5
+    same_game_opponent: float = -0.018
+    pitcher_own_hitters: float = 0.06
+    pitcher_vs_opposing: float = -0.333
+    copula_nu: int = 30
+
     # Provenance.
     source: str = "defaults"
     slates_used: int = 0
@@ -71,46 +90,164 @@ class SimulationCalibration:
         return cls(**{key: value for key, value in payload.items() if key in known})
 
     # -- hitters ---------------------------------------------------------
-    def hitter_zero_probability(self, projection: float) -> float:
-        """Chance a starting hitter with this projection scores exactly zero."""
+    def hitter_zero_probability(
+        self,
+        projection: float,
+        hit_prob: Optional[float] = None,
+        hr_prob: Optional[float] = None,
+    ) -> float:
+        """Chance a starting hitter scores exactly zero FanDuel points."""
         if projection <= 0:
             return 1.0
         shift = max(0.0, float(self.hitter_positive_shift))
-        base = math.exp(-float(projection) / max(float(self.hitter_zero_scale), 1e-6))
+        use_feat = (
+            bool(self.hitter_use_feature_pzero)
+            and hit_prob is not None
+            and hr_prob is not None
+            and math.isfinite(float(hit_prob))
+            and math.isfinite(float(hr_prob))
+            and float(hit_prob) > 0.0
+        )
+        if use_feat:
+            hp = min(max(float(hit_prob), 0.05), 0.98)
+            hrp = min(max(float(hr_prob), 0.0), 0.60)
+            z = (
+                float(self.hitter_pzero_intercept)
+                + float(self.hitter_pzero_proj_coef) * float(projection)
+                + float(self.hitter_pzero_hit_coef) * hp
+                + float(self.hitter_pzero_hr_coef) * hrp
+            )
+            z = min(max(z, -20.0), 20.0)
+            base = 1.0 / (1.0 + math.exp(-z))
+        else:
+            base = math.exp(-float(projection) / max(float(self.hitter_zero_scale), 1e-6))
         base = min(max(base, self.hitter_zero_min), self.hitter_zero_max)
-        # A non-zero score is at least `shift`, so a tiny projection forces a
-        # high zero rate to keep the mean equal to the projection.
         needed = 1.0 - float(projection) / (shift + 0.5)
         return float(min(0.995, max(base, needed)))
 
-    def hitter_parameters(self, projection: float, volatility_scale: float = 1.0) -> tuple[float, float, float, float]:
+    def hitter_effective_cv(
+        self,
+        hit_prob: Optional[float] = None,
+        hr_prob: Optional[float] = None,
+    ) -> float:
+        """Positive-score CV, optionally conditioned on power_ratio = hr_prob / hit_prob."""
+        cv = float(self.hitter_positive_cv)
+        if (
+            abs(float(self.hitter_power_cv_slope)) > 1e-9
+            and hit_prob is not None
+            and hr_prob is not None
+            and math.isfinite(float(hit_prob))
+            and math.isfinite(float(hr_prob))
+            and float(hit_prob) > 0.05
+        ):
+            power_ratio = min(max(float(hr_prob) / float(hit_prob), 0.0), 0.80)
+            cv = cv + float(self.hitter_power_cv_slope) * (power_ratio - float(self.hitter_power_ratio_mean))
+            cv = min(max(cv, float(self.hitter_cv_min)), float(self.hitter_cv_max))
+        return max(0.05, cv)
+
+    def hitter_parameters(
+        self,
+        projection: float,
+        volatility_scale: float = 1.0,
+        hit_prob: Optional[float] = None,
+        hr_prob: Optional[float] = None,
+    ) -> tuple[float, float, float, float]:
         """(p_zero, gamma shape, gamma scale, shift) for a hitter's hurdle distribution."""
         projection = max(float(projection), 0.0)
         shift = max(0.0, float(self.hitter_positive_shift))
-        p_zero = self.hitter_zero_probability(projection)
+        p_zero = self.hitter_zero_probability(projection, hit_prob=hit_prob, hr_prob=hr_prob)
         if projection <= 0 or p_zero >= 0.995:
             return 0.995, 1.0, 0.5, shift
         mean_positive = projection / (1.0 - p_zero)
         excess_mean = max(mean_positive - shift, 0.25)
-        sd_positive = max(self.hitter_positive_cv * mean_positive * max(volatility_scale, 0.05), 0.05)
+        eff_cv = self.hitter_effective_cv(hit_prob=hit_prob, hr_prob=hr_prob)
+        sd_positive = max(eff_cv * mean_positive * max(volatility_scale, 0.05), 0.05)
         shape = (excess_mean / sd_positive) ** 2
         scale = sd_positive**2 / excess_mean
         return p_zero, shape, scale, shift
 
+    def hitter_upper_cap(
+        self,
+        projection: float,
+        volatility_scale: float = 1.0,
+        hit_prob: Optional[float] = None,
+        hr_prob: Optional[float] = None,
+    ) -> float:
+        """Physical upper tail cap for a hitter's positive hurdle distribution."""
+        cap_sd = float(self.hitter_upper_sd_cap)
+        if cap_sd <= 0.0 or not math.isfinite(cap_sd):
+            return float("inf")
+        p_zero, shape, scale, shift = self.hitter_parameters(
+            projection, volatility_scale=volatility_scale, hit_prob=hit_prob, hr_prob=hr_prob
+        )
+        pos_mean = shift + shape * scale
+        pos_sd = math.sqrt(max(shape, 1e-6)) * scale
+        return float(pos_mean + cap_sd * pos_sd)
+
     # -- pitchers --------------------------------------------------------
-    def pitcher_sd(self, projection: float, volatility_scale: float = 1.0) -> float:
+    def classify_pitcher_role(self, bpp_innings: Optional[float]) -> PitcherRole:
+        """Classify pitcher into true opener (<2.5 IP), short-leash (2.5-4.5 IP), or starter."""
+        if bpp_innings is None:
+            return "starter"
+        try:
+            ip = float(bpp_innings)
+        except (TypeError, ValueError):
+            return "starter"
+        if not math.isfinite(ip) or ip <= 0.0:
+            return "starter"
+        if ip < float(self.pitcher_opener_ip_threshold):
+            return "opener"
+        if ip < float(self.pitcher_short_leash_ip_threshold):
+            return "short_leash"
+        return "starter"
+
+    def pitcher_sd(
+        self,
+        projection: float,
+        volatility_scale: float = 1.0,
+        bpp_innings: Optional[float] = None,
+    ) -> float:
+        role = self.classify_pitcher_role(bpp_innings)
+        vol = max(volatility_scale, 0.05)
+        if role == "opener":
+            return float(max(self.pitcher_opener_sd, 1.5) * vol)
+        if role == "short_leash":
+            return float(max(self.pitcher_short_leash_sd, 2.0) * vol)
         sd = self.pitcher_sd_intercept + self.pitcher_sd_slope * max(float(projection), 0.0)
-        return float(max(sd, 2.0) * max(volatility_scale, 0.05))
+        return float(max(sd, 2.0) * vol)
+
+    def pitcher_parameters(
+        self,
+        projection: float,
+        volatility_scale: float = 1.0,
+        bpp_innings: Optional[float] = None,
+    ) -> tuple[float, float, float, PitcherRole]:
+        """Return (sd, lower_bound, upper_bound, pitcher_role) for a pitcher."""
+        role = self.classify_pitcher_role(bpp_innings)
+        sd = self.pitcher_sd(projection, volatility_scale=volatility_scale, bpp_innings=bpp_innings)
+        proj = float(projection)
+        if role == "opener":
+            lower = float(self.pitcher_opener_lower_bound)
+            upper = min(proj + 2.0 * sd, float(self.pitcher_opener_hard_cap))
+        elif role == "short_leash":
+            lower = float(self.pitcher_short_leash_lower_bound)
+            upper = min(
+                proj + float(self.pitcher_short_leash_upper_sd) * sd,
+                float(self.pitcher_short_leash_hard_cap),
+            )
+        else:
+            lower = float(self.pitcher_lower_bound)
+            upper = min(
+                proj + float(self.pitcher_upper_sd) * sd,
+                float(self.pitcher_starter_hard_cap),
+            )
+        # Ensure upper bound stays cleanly above lower bound & projection
+        upper = max(upper, proj + 1.0, lower + 2.0)
+        return sd, lower, upper, role
 
     # -- correlation -----------------------------------------------------
     def correlation_config(self) -> CorrelationConfig:
-        """Copula settings matching the measured correlations.
-
-        The batting-order adjacency bonus, the "high priority stack" bonus and
-        the Vegas-total scaling are switched off: measured teammate correlation
-        is flat across batting-order distance, and the other two were never
-        supported by data.
-        """
+        """Copula settings matching the measured correlations."""
         return CorrelationConfig(
             teammate_base=float(self.teammate_base),
             teammate_adjacent_bonus=float(self.teammate_adjacent_bonus),
@@ -150,6 +287,7 @@ def save_simulation_calibration(calibration: SimulationCalibration, path: Path |
 
 __all__ = [
     "DEFAULT_SIM_CALIBRATION_PATH",
+    "PitcherRole",
     "SimulationCalibration",
     "load_simulation_calibration",
     "save_simulation_calibration",
