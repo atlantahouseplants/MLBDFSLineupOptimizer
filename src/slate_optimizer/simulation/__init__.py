@@ -34,6 +34,13 @@ from .gpu_kernel import (
     score_mlb_contest_cpu_reference,
     score_mlb_contest_torch,
 )
+from .joint_selector import (
+    DEFAULT_SLEEVE_B_MULT,
+    JointPortfolioResult,
+    SleeveUtilityConfig,
+    select_portfolio_joint_utility,
+    select_portfolio_pure_ev,
+)
 from .field_learning import (
     FieldDuplicationProfile,
     compute_actual_ownership,
@@ -98,6 +105,11 @@ __all__ = [
     "run_mlb_ensemble_gpu",
     "score_mlb_contest_cpu_reference",
     "score_mlb_contest_torch",
+    "DEFAULT_SLEEVE_B_MULT",
+    "JointPortfolioResult",
+    "SleeveUtilityConfig",
+    "select_portfolio_joint_utility",
+    "select_portfolio_pure_ev",
     "FieldDuplicationProfile",
     "compute_actual_ownership",
     "extract_contest_lineup_players",

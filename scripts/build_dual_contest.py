@@ -1,22 +1,17 @@
-"""Build a shared-exposure 300-lineup portfolio split into two 150-lineup contests.
+"""DEPRECATED (2026 non-simulated path retired in Phase 3).
 
-Mirrors the dashboard "Process Slate" pipeline without Streamlit:
-raw BPP sims + DFS Optimizer (Upside/Bust/Median) + FanDuel salaries +
-pasted batting orders -> projections -> GPP solver -> two upload CSVs.
+Use the canonical 2027 RTX 5070 GPU-simulated pipeline instead:
+    python scripts/run_mlb_slate.py --date YYYY-MM-DD --template <entries-upload-template.csv> --bpp-dir <dir>
 
-Usage:
-    python scripts/build_dual_contest.py \
-        --fanduel <players-list.csv> \
-        --bpp-dir <dir with the 4 BallparkPal_*.xlsx> \
-        --dfs-file <Ballpark DFS export> [--dfs-file <second export>] \
-        --paste <lineup paste txt> \
-        --total 300 --out-dir outputs
+This module is retained strictly as a deprecation wrapper so stale scripts/docs fail loudly
+with migration guidance instead of silently exporting non-simulated lineups.
 """
 from __future__ import annotations
 
 import argparse
 import sys
 import tempfile
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -251,9 +246,12 @@ def hard_validate(lineups, salary_cap: int, label: str) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--fanduel", required=True, type=Path)
-    ap.add_argument("--bpp-dir", required=True, type=Path)
+    ap = argparse.ArgumentParser(
+        description="DEPRECATED non-simulated MLB builder — migrate to scripts/run_mlb_slate.py."
+    )
+    ap.add_argument("--allow-deprecated-non-sim", action="store_true", help="Explicitly opt into retired 2026 non-simulated path.")
+    ap.add_argument("--fanduel", type=Path, default=None)
+    ap.add_argument("--bpp-dir", type=Path, default=None)
     ap.add_argument("--dfs-file", action="append", type=Path, default=[])
     ap.add_argument("--paste", type=Path, default=None)
     ap.add_argument("--total", type=int, default=300)
@@ -268,6 +266,18 @@ def main() -> None:
     ap.add_argument("--dataset-pickle", type=Path, default=None,
                     help="Cache path: load the optimizer dataset if it exists, else build and save it")
     args = ap.parse_args()
+
+    msg = (
+        "DEPRECATION ERROR: scripts/build_dual_contest.py (non-simulated 2026 path) has been retired. "
+        "Use the canonical GPU-simulated pipeline instead:\n"
+        "  env -u PYTHONPATH .venv/bin/python scripts/run_mlb_slate.py --date YYYY-MM-DD --template <FD_template.csv> --bpp-dir <bpp_dir>"
+    )
+    warnings.warn(msg, DeprecationWarning, stacklevel=2)
+    print(msg, file=sys.stderr)
+    if not args.allow_deprecated_non_sim:
+        raise SystemExit(2)
+    if args.fanduel is None or args.bpp_dir is None:
+        ap.error("--fanduel and --bpp-dir are required when using --allow-deprecated-non-sim")
 
     if args.dataset_pickle and args.dataset_pickle.exists():
         dataset = pd.read_pickle(args.dataset_pickle)

@@ -355,6 +355,7 @@ def _add_stack_constraints(
     decision_vars: Dict[int, LpVariable],
     stack_template: Tuple[int, ...],
     min_game_total: Optional[float] = None,
+    allowed_stack_teams: Optional[Sequence[str]] = None,
     leverage_weight: float = 0.0,
 ) -> List[Tuple[str, str, LpVariable]]:
     """Add assignment-based stack constraints ensuring distinct teams per group.
@@ -391,6 +392,9 @@ def _add_stack_constraints(
             if pd.notna(team_meta.loc[code, "vegas_game_total"])
             and team_meta.loc[code, "vegas_game_total"] >= min_game_total
         ]
+    if allowed_stack_teams is not None:
+        allowed_set = {str(t).upper().strip() for t in allowed_stack_teams if str(t).strip()}
+        team_codes = [code for code in team_codes if str(code).upper().strip() in allowed_set]
     if not team_codes:
         return []
 
@@ -489,13 +493,16 @@ def generate_lineups(
     min_salary: Optional[int] = None,
     min_uniques: int = 1,
     allow_stack_fallback: bool = True,
+    allowed_stack_teams: Optional[Sequence[str]] = None,
+    seed: Optional[int] = None,
+    solver_threads: Optional[int] = None,
 ) -> List[LineupResult]:
     df = dataset.copy()
     df["fd_player_id"] = df["fd_player_id"].astype(str).str.strip()
     df["player_type"] = df["player_type"].astype(str)
     df["proj_fd_mean"] = pd.to_numeric(df["proj_fd_mean"], errors="coerce").fillna(0.0)
     df["salary"] = pd.to_numeric(df["salary"], errors="coerce").fillna(0).astype(int)
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(seed)
 
     # Resolve stack template: rotation > single template > legacy fallback
     if stack_rotation is not None:
@@ -557,6 +564,7 @@ def generate_lineups(
             stack_info = _add_stack_constraints(
                 prob, pool, decision_vars, current_template,
                 min_game_total=min_game_total_for_stacks,
+                allowed_stack_teams=allowed_stack_teams,
                 leverage_weight=leverage_weight,
             )
             stack_constraints_unavailable = requires_stack_constraints and not stack_info
@@ -596,7 +604,7 @@ def generate_lineups(
                         continue
                     prob += lpSum(decision_vars[idx] for idx in opp_indices) >= bring_back_count * stack_var
 
-        solver = get_milp_solver(msg=False)
+        solver = get_milp_solver(msg=False, threads=solver_threads)
         fell_back_to_no_stacks = False
         if stack_constraints_unavailable:
             if not allow_stack_fallback:
