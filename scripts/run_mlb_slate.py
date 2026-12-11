@@ -81,8 +81,10 @@ from slate_optimizer.projection.baseline import (
 from slate_optimizer.simulation.field_generator_fast import generate_mlb_field_fast
 from slate_optimizer.simulation.gpu_kernel import build_mlb_game_specs, run_mlb_ensemble_gpu
 from slate_optimizer.simulation.joint_selector import (
+    DEFAULT_BANKROLL_DOLLARS,
+    DEFAULT_SELECTION_METHOD,
     SleeveUtilityConfig,
-    select_portfolio_joint_utility,
+    select_portfolio,
 )
 
 
@@ -295,6 +297,8 @@ def run_canonical_mlb_slate(
     field_size: int = 50_000,
     total_draws: int = 50_000,
     oos_draws: int = 10_000,
+    selection_method: str = DEFAULT_SELECTION_METHOD,
+    bankroll_dollars: float = DEFAULT_BANKROLL_DOLLARS,
     b_mult_override: Optional[float] = None,
     device: str = "auto",
     out_dir: Path = REPO_ROOT / "output",
@@ -476,6 +480,7 @@ def run_canonical_mlb_slate(
             sleeve_tier=sleeve_tier,
             entry_fee=avg_fee,
             n_lineups=n_unique_target,
+            bankroll_dollars=None if b_mult_override is not None else float(bankroll_dollars),
             b_mult=b_mult_override,
             max_pitcher_exposure=profile.max_pitcher_exposure,
             max_batter_exposure=profile.max_batter_exposure,
@@ -486,18 +491,28 @@ def run_canonical_mlb_slate(
             device=device,
         )
         pm = sim_res["payout_matrices"][sleeve_tier]
+        in_ev = sim_res["ensemble"][f"ev_{sleeve_tier}"][:cand_n_eff]
         oos_ev = getattr(sim_res["oos"], f"ev_{sleeve_tier}")[:cand_n_eff]
-        sel_res = select_portfolio_joint_utility(pm, oos_ev, cand_idx_eff, elig_df, cfg)
+        sel_res = select_portfolio(
+            pm,
+            oos_ev,
+            cand_idx_eff,
+            elig_df,
+            cfg,
+            method=selection_method,
+            insample_ev_mult=in_ev,
+        )
 
         sel_lineups = [cand_lineups_eff[i] for i in sel_res.selected_indices]
+        sel_in_ev = [float(in_ev[i]) for i in sel_res.selected_indices]
         sel_oos = [float(oos_ev[i]) for i in sel_res.selected_indices]
 
-        # 5a. Stride-deal by (Pitcher, PrimaryStack) across contests in this sleeve
+        # 5a. Stride-deal by (Pitcher, PrimaryStack) using strictly IN-SAMPLE EV (zero OOS leakage!)
         c_counts = {b.contest_id: b.n_entries for b in s_buckets}
         dealt = deal_sleeve_lineups_stride(
             sel_lineups,
             c_counts,
-            oos_evs=sel_oos,
+            oos_evs=sel_in_ev,
             allow_repeat_across_contests=(n_unique_target < total_sleeve_entries) or profile.allow_cross_contest_repeat,
         )
 
@@ -514,11 +529,12 @@ def run_canonical_mlb_slate(
             contest_lineup_meta[b.contest_id] = meta_list
 
         sleeve_reports[sleeve_tier] = {
+            "method": sel_res.method,
             "contests": len(s_buckets),
             "total_entries": total_sleeve_entries,
             "unique_selected": sel_res.n_selected,
             "entry_fee": avg_fee,
-            "b_mult": sel_res.b_mult,
+            "b_mult": round(sel_res.b_mult, 2),
             "b_dollars": round(sel_res.b_dollars, 2),
             "buyin_dollars": round(sel_res.buyin_dollars, 2),
             "portfolio_roi": round(sel_res.portfolio_roi, 4),
@@ -788,7 +804,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--field-size", type=int, default=50_000, help="Simulated field size (50000 or 100000).")
     ap.add_argument("--draws", type=int, default=50_000, help="4-regime GPU ensemble draws (50000 or 100000).")
     ap.add_argument("--oos-draws", type=int, default=10_000, help="Unseen Market-Anchored + Shocks OOS gate draws.")
-    ap.add_argument("--b-mult", type=float, default=None, help="Override concave utility B multiple.")
+    ap.add_argument(
+        "--selection-method",
+        default=DEFAULT_SELECTION_METHOD,
+        choices=["pure_ev", "joint_utility"],
+        help="Portfolio selector (default: pure_ev, locked by clean 19-slate OOS benchmark).",
+    )
+    ap.add_argument("--bankroll", type=float, default=DEFAULT_BANKROLL_DOLLARS, help="Real dollar bankroll B for joint_utility E[log(B+W)].")
+    ap.add_argument("--b-mult", type=float, default=None, help="Optional legacy buy-in multiple override for B.")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "output")
     ap.add_argument("--export-dir", type=Path, default=REPO_ROOT / "exports")
@@ -815,6 +838,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             field_size=args.field_size,
             total_draws=args.draws,
             oos_draws=args.oos_draws,
+            selection_method=args.selection_method,
+            bankroll_dollars=args.bankroll,
             b_mult_override=args.b_mult,
             device=args.device,
             out_dir=args.out_dir,

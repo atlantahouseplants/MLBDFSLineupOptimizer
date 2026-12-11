@@ -1,36 +1,45 @@
-"""Per-sleeve fee-scaled Joint Concave-Utility portfolio selector E[log(B + W)].
+"""Real-bankroll Joint Concave-Utility portfolio selector E[log(B_bankroll + W_dollars)] vs Pure In-Sample EV.
 
-Operates directly on the retained ``float32`` ``(S_joint x N_candidates)`` exact
-duplicate-split payout matrix from ``gpu_kernel.run_mlb_ensemble_gpu`` plus the
-unseen 10k Market-Anchored + Shocks OOS EV gate.
+Operates strictly on the retained in-sample ``float32`` ``(S_joint x N_candidates)`` exact
+duplicate-split payout matrix from ``gpu_kernel.run_mlb_ensemble_gpu``.
 
-Provides two selectors sharing identical feasibility rules (hard pitcher/batter/stack
-exposure caps, stance floors/caps, min-uniques, and OOS EV gate) for apples-to-apples
-head-to-head benchmarking across the 23 real-salary 2026 slates:
-  1. ``select_portfolio_joint_utility`` — Greedy marginal ``E[log(B + W)]`` scaled to
-     real sleeve buy-in (``B = b_mult * K * entry_fee``), GPU-accelerated on RTX 5070
-     with automatic CPU fallback.
-  2. ``select_portfolio_pure_ev`` — Pure OOS-EV greedy selector with identical hard caps.
+Key integrity contracts:
+  1. **Real Dollar Bankroll ``B_bankroll``:** Anchors ``E[log(B_bankroll + W_dollars)]``
+     to the operator's actual dollar bankroll (``bankroll_dollars``) so ``entry_fee``
+     does NOT cancel algebraically out of ``log(B + W)``. Higher-stakes sleeves
+     ($3-$5) naturally receive stronger concavity / diversification than $0.05 Nickel
+     sleeves for the same bankroll.
+  2. **Zero OOS-in-Selection Leakage:** The unseen 10k Market-Anchored + Shocks OOS
+     draws (``oos_ev_mult``) are NEVER read during candidate filtering, gating, or
+     greedy ranking — they are used strictly post-selection as an honest diagnostic.
+  3. **Apples-to-Apples Selectors:** ``select_portfolio_joint_utility`` and
+     ``select_portfolio_pure_ev`` share identical feasibility rules (hard pitcher/batter/
+     stack exposure caps, stance floors/caps, min-uniques).
 """
 from __future__ import annotations
 
 import math
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import torch
 
-from .gpu_kernel import CANONICAL_MLB_CURVE_SPECS, resolve_device
+from .gpu_kernel import resolve_device
 
-# Default sleeve bankroll-multiple B (B_dollars = b_mult * n_lineups * entry_fee).
-# Empirically locked via the 23-slate real-salary 20-lineup head-to-head benchmark
-# (data/backtest/joint_selector_2026_summary.csv, min_n_selected == 20 on all 644 rows):
-#   - nickel_150 / quarter_150: B = 2.0x (peak actual_best 179.24 / 178.37, +9.5-11.2pp ROI & +1.4-1.6pp top_hit over pure EV)
-#   - small_mid_gpp:            B = 1.5x (peak actual_best 178.08, +4.8pp P(profit), +10.8pp shallower CVaR10)
-#   - se_20max:                 B = 1.0x (beats pure EV on actual_best 176.69, +5.4pp P(profit), +13.9pp shallower CVaR10)
+DEFAULT_BANKROLL_DOLLARS: float = 1_000.0
+# Locked via 19-slate clean pre-lock head-to-head benchmark (K=150 MME / K=20 Small-SE,
+# zero OOS leakage, marginal scoring, 15%-20% 1st-place real FanDuel payout curves):
+# pure_ev + hard caps beats joint_utility on unseen 10k OOS EV across all 4 sleeves:
+#   nickel_150:    1.2011 vs 1.1651 (+3.60pp)
+#   quarter_150:   1.2061 vs 1.1815 (+2.46pp)
+#   small_mid_gpp: 1.3528 vs 1.3366 (+1.62pp)
+#   se_20max:      1.3775 vs 1.3694 (+0.81pp)
+DEFAULT_SELECTION_METHOD: str = "pure_ev"
+
+# Retained for backward-compatible reference/reporting only (when bankroll_dollars is explicitly None)
 DEFAULT_SLEEVE_B_MULT: Dict[str, float] = {
     "nickel_150": 2.0,
     "quarter_150": 2.0,
@@ -41,33 +50,48 @@ DEFAULT_SLEEVE_B_MULT: Dict[str, float] = {
 
 @dataclass
 class SleeveUtilityConfig:
-    """Per-sleeve selection constraints and concave utility scaling."""
+    """Per-sleeve selection constraints and real-bankroll concave utility scaling."""
 
     sleeve_tier: str = "quarter_150"
     entry_fee: float = 0.25
     n_lineups: int = 150
+    bankroll_dollars: Optional[float] = DEFAULT_BANKROLL_DOLLARS
+    # Optional legacy buy-in multiple; only used when bankroll_dollars is explicitly set to None.
     b_mult: Optional[float] = None
     max_pitcher_exposure: float = 0.35
     max_batter_exposure: float = 0.40
     max_stack_exposure: float = 0.30
     min_uniques: int = 2
-    oos_ev_floor: float = 0.85  # active unseen 10k Market-Anchored + Shocks OOS EV gate (graceful fallback if < target_k pass)
+    # Strictly in-sample EV floor (0.0 disables). Never touches OOS draws.
+    insample_ev_floor: float = 0.0
+    # Deprecated alias retained for signature compatibility; NEVER used to filter on OOS!
+    oos_ev_floor: float = 0.0
     stance_min_exposures: Dict[str, float] = field(default_factory=dict)
     stance_max_exposures: Dict[str, float] = field(default_factory=dict)
     device: str = "auto"
 
-    def resolved_b_mult(self) -> float:
-        if self.b_mult is not None:
-            return max(0.05, float(self.b_mult))
-        return float(DEFAULT_SLEEVE_B_MULT.get(self.sleeve_tier, 2.0))
+    def resolved_b_dollars(self, k_lineups: Optional[int] = None) -> float:
+        """Resolve dollar bankroll B for ``E[log(B + W_dollars)]`` without fee cancellation."""
+        if self.bankroll_dollars is not None:
+            return max(1e-6, float(self.bankroll_dollars))
+        k = max(1, int(k_lineups if k_lineups is not None else self.n_lineups))
+        bm = max(0.05, float(self.b_mult)) if self.b_mult is not None else float(
+            DEFAULT_SLEEVE_B_MULT.get(self.sleeve_tier, 2.0)
+        )
+        return max(1e-6, bm * k * max(1e-9, float(self.entry_fee)))
+
+    def resolved_b_mult(self, k_lineups: Optional[int] = None) -> float:
+        k = max(1, int(k_lineups if k_lineups is not None else self.n_lineups))
+        buyin = max(1e-9, k * float(self.entry_fee))
+        return self.resolved_b_dollars(k) / buyin
 
 
 @dataclass
 class JointPortfolioResult:
-    """Selected sleeve portfolio with exact correlated simulation diagnostics."""
+    """Selected sleeve portfolio with exact correlated simulation & post-selection OOS diagnostics."""
 
     selected_indices: List[int]
-    method: str  # "joint_utility" | "pure_oos_ev"
+    method: str  # "joint_utility" | "pure_ev"
     sleeve_tier: str
     entry_fee: float
     n_requested: int
@@ -132,7 +156,7 @@ def _extract_candidate_metadata(
 def _compute_portfolio_metrics(
     selected: List[int],
     payout_matrix_mult: np.ndarray,
-    oos_ev_mult: np.ndarray,
+    oos_ev_mult: Optional[np.ndarray],
     lineups_idx: np.ndarray,
     pitcher_idx: np.ndarray,
     primary_stacks: List[str],
@@ -141,13 +165,13 @@ def _compute_portfolio_metrics(
     player_ids: List[str],
     config: SleeveUtilityConfig,
     method: str,
-    oos_gate_relaxed: bool,
+    insample_gate_relaxed: bool,
 ) -> JointPortfolioResult:
     k = len(selected)
     fee = float(config.entry_fee)
-    b_mult = config.resolved_b_mult()
     buyin = max(1e-9, k * fee)
-    b_dollars = max(1e-6, b_mult * buyin)
+    b_dollars = config.resolved_b_dollars(k if k > 0 else config.n_lineups)
+    b_mult = b_dollars / buyin if k > 0 else config.resolved_b_mult()
 
     if k == 0:
         return JointPortfolioResult(
@@ -176,11 +200,10 @@ def _compute_portfolio_metrics(
             max_realized_pitcher_exp=0.0,
             max_realized_batter_exp=0.0,
             max_realized_stack_exp=0.0,
-            oos_gate_relaxed=oos_gate_relaxed,
+            oos_gate_relaxed=insample_gate_relaxed,
         )
 
     sel_arr = np.asarray(selected, dtype=np.int64)
-    # Sum correlated payouts across selected lineups per simulation draw s
     w_mult = payout_matrix_mult[:, sel_arr].astype(np.float64).sum(axis=1)  # (S_joint,)
     w_dollars = w_mult * fee
     net_dollars = w_dollars - buyin
@@ -188,21 +211,25 @@ def _compute_portfolio_metrics(
     ev_dollars = float(w_dollars.mean())
     ev_mult = ev_dollars / buyin
     roi = ev_mult - 1.0
-    oos_mean = float(np.mean(oos_ev_mult[sel_arr])) if len(oos_ev_mult) >= int(sel_arr.max()) + 1 else ev_mult
+
+    # Post-selection diagnostic ONLY (never read during candidate selection!)
+    if oos_ev_mult is not None:
+        oos_arr = np.asarray(oos_ev_mult, dtype=np.float64)
+        oos_mean = float(np.mean(oos_arr[sel_arr])) if len(oos_arr) >= int(sel_arr.max()) + 1 else ev_mult
+    else:
+        oos_mean = ev_mult
 
     p_profit = float(np.mean(w_dollars > buyin))
     p_2x = float(np.mean(w_dollars >= 2.0 * buyin))
     p_10x = float(np.mean(w_dollars >= 10.0 * buyin))
-    # Top-hit: at least one selected lineup earns >= 25x entry fee in draw s
     max_single_mult = payout_matrix_mult[:, sel_arr].max(axis=1)
     p_top_hit = float(np.mean(max_single_mult >= 25.0))
 
     q10 = np.quantile(net_dollars, 0.10)
     tail_mask = net_dollars <= q10
     cvar_10 = float(net_dollars[tail_mask].mean()) if np.any(tail_mask) else float(q10)
-    mean_u = float(np.log(b_dollars + w_dollars).mean())
+    mean_u = float(np.log(np.maximum(b_dollars + w_dollars, 1e-9)).mean())
 
-    # Exposure & diversity diagnostics
     sel_mem = membership[sel_arr].astype(np.float32)  # (K, P)
     p_counts = sel_mem.sum(axis=0)
     p_exp = p_counts / float(k)
@@ -221,7 +248,6 @@ def _compute_portfolio_metrics(
     else:
         mean_ov = 0.0
 
-    # Check stance compliance
     pid_to_idx = {pid: idx for idx, pid in enumerate(player_ids)}
     floors_met = True
     for pid, min_e in config.stance_min_exposures.items():
@@ -265,7 +291,7 @@ def _compute_portfolio_metrics(
         max_realized_pitcher_exp=max_p_exp,
         max_realized_batter_exp=max_b_exp,
         max_realized_stack_exp=max_st_exp,
-        oos_gate_relaxed=oos_gate_relaxed,
+        oos_gate_relaxed=insample_gate_relaxed,
         stance_floors_met=floors_met,
         stance_caps_respected=caps_ok,
     )
@@ -273,21 +299,33 @@ def _compute_portfolio_metrics(
 
 def _select_sleeve_core(
     payout_matrix_mult: np.ndarray,
-    oos_ev_mult: np.ndarray,
+    oos_ev_mult: Optional[np.ndarray],
     lineups_idx: np.ndarray,
     players_df: pd.DataFrame,
     config: SleeveUtilityConfig,
     *,
     use_joint_utility: bool,
+    insample_ev_mult: Optional[np.ndarray] = None,
 ) -> JointPortfolioResult:
-    """Shared constrained greedy selector supporting both E[log(B+W)] and Pure OOS-EV."""
+    """Shared constrained greedy selector supporting both E[log(B_bankroll + W)] and Pure In-Sample EV.
+
+    ``oos_ev_mult`` is strictly ignored during candidate filtering and selection and passed
+    exclusively to ``_compute_portfolio_metrics`` for post-selection reporting.
+    """
     n_draws, n_cand = payout_matrix_mult.shape
     if len(lineups_idx) != n_cand:
         raise ValueError(f"lineups_idx len ({len(lineups_idx)}) != payout_matrix cols ({n_cand})")
     target_k = min(int(config.n_lineups), n_cand)
     fee = float(config.entry_fee)
-    b_mult = config.resolved_b_mult()
-    b_dollars = max(1e-6, b_mult * max(1, target_k) * fee)
+    b_dollars = config.resolved_b_dollars(target_k)
+
+    # Pure in-sample candidate EV (never touches oos_ev_mult!)
+    if insample_ev_mult is not None:
+        in_ev_arr = np.asarray(insample_ev_mult, dtype=np.float64)
+        if len(in_ev_arr) != n_cand:
+            raise ValueError(f"insample_ev_mult len ({len(in_ev_arr)}) != n_cand ({n_cand})")
+    else:
+        in_ev_arr = payout_matrix_mult.astype(np.float64).mean(axis=0)
 
     pitcher_idx, primary_stacks, is_pitcher, membership, player_ids = _extract_candidate_metadata(
         lineups_idx, players_df
@@ -322,28 +360,16 @@ def _select_sleeve_core(
         base_allowed &= ~has_banned
     cand_allowed = base_allowed.copy()
 
-    # Active Unseen 10k Market-Anchored + Shocks OOS EV gate:
-    # Filter candidates below oos_ev_floor when enough candidates clear it (with graceful
-    # top-OOS-subset relaxation if a high-rake slate has fewer than target_k above floor).
-    oos_arr = np.asarray(oos_ev_mult, dtype=np.float64)
-    oos_gate_relaxed = False
-    if config.oos_ev_floor > 0.0:
-        passes_oos = base_allowed & (oos_arr >= float(config.oos_ev_floor))
-        if int(passes_oos.sum()) >= target_k:
-            cand_allowed = passes_oos
+    # Optional purely IN-SAMPLE EV floor (NEVER filters on OOS draws!)
+    insample_gate_relaxed = False
+    if config.insample_ev_floor > 0.0:
+        passes_in = base_allowed & (in_ev_arr >= float(config.insample_ev_floor))
+        if int(passes_in.sum()) >= target_k:
+            cand_allowed = passes_in
         else:
-            oos_gate_relaxed = True
-            # Still filter out the weakest bottom-tail OOS candidates when pool >> target_k
-            avail_idx = np.flatnonzero(base_allowed)
-            keep_n = min(len(avail_idx), max(target_k * 2, int(round(len(avail_idx) * 0.60))))
-            if keep_n < len(avail_idx):
-                top_order = avail_idx[np.argsort(-oos_arr[avail_idx])[:keep_n]]
-                narrowed = np.zeros(n_cand, dtype=bool)
-                narrowed[top_order] = True
-                cand_allowed = narrowed
+            insample_gate_relaxed = True
 
     # Prepare payout matrix in dollars on GPU (RTX 5070) or CPU in (C, S) row-major layout
-    # for coalesced contiguous candidate slicing during marginal E[log(B+W)] scoring.
     dev = resolve_device(config.device) if use_joint_utility else torch.device("cpu")
     d_dollars_T: Optional[torch.Tensor] = None
     w_dollars_t: Optional[torch.Tensor] = None
@@ -353,13 +379,11 @@ def _select_sleeve_core(
         d_dollars_T.mul_(float(fee))
         w_dollars_t = torch.zeros((n_draws,), dtype=torch.float32, device=dev)
 
-    # Active tracking state (incremental max_ov_so_far avoids O(t * C * P) matmuls per step)
     selected: List[int] = []
     chosen_mask = np.zeros(n_cand, dtype=bool)
     p_counts = np.zeros(n_players, dtype=np.int64)
     st_counts = np.zeros(len(uniq_stack_teams), dtype=np.int64)
     max_overlap_allowed = 9 - max(1, int(config.min_uniques))
-    mem_i16 = membership.astype(np.int16)
     max_ov_so_far = np.zeros(n_cand, dtype=np.int16)
 
     # Build stance floor targets
@@ -377,19 +401,16 @@ def _select_sleeve_core(
             mask &= membership[:, require_player] > 0
         if not np.any(mask):
             return mask
-        # Check player caps (players at cap cannot appear in next candidate)
         full_p = np.flatnonzero(p_counts >= player_max_cnt)
         if len(full_p) > 0:
             mask &= ~membership[:, full_p].any(axis=1)
         if not np.any(mask):
             return mask
-        # Check stack caps
         full_st = np.flatnonzero(st_counts >= stack_max_cnt)
         if len(full_st) > 0:
             mask &= ~np.isin(cand_st_id, full_st)
         if not np.any(mask) or not selected or cur_max_ov >= 8:
             return mask
-        # O(C) min-uniques check via incrementally maintained max_ov_so_far
         mask &= max_ov_so_far <= cur_max_ov
         return mask
 
@@ -397,14 +418,13 @@ def _select_sleeve_core(
         if len(feas_indices) == 1:
             return int(feas_indices[0])
         if not use_joint_utility or d_dollars_T is None or w_dollars_t is None:
-            # Pure OOS-EV selection
-            best_pos = int(np.argmax(oos_arr[feas_indices]))
+            # Strictly IN-SAMPLE pure EV selection (zero OOS leakage!)
+            best_pos = int(np.argmax(in_ev_arr[feas_indices]))
             return int(feas_indices[best_pos])
-        # Exact marginal E[log(B_dollars + W_dollars + D[feas, :])] on RTX 5070 / CPU
+        # Exact marginal E[log(B_bankroll + W_dollars + D[feas, :])] on RTX 5070 / CPU
         with torch.no_grad():
             f_t = torch.as_tensor(feas_indices, dtype=torch.long, device=dev)
             base_w = (float(b_dollars) + w_dollars_t).unsqueeze(0)  # (1, S)
-            # Evaluate in row blocks over contiguous (C, S) tensor
             best_score = -float("inf")
             best_cand = int(feas_indices[0])
             block = 1024
@@ -424,7 +444,6 @@ def _select_sleeve_core(
         chosen_mask[c_idx] = True
         p_counts[lineups_idx[c_idx]] += 1
         st_counts[cand_st_id[c_idx]] += 1
-        # Incrementally update pairwise overlap ceiling in O(C * 9)
         ov_new = membership[:, lineups_idx[c_idx]].sum(axis=1, dtype=np.int16)
         np.maximum(max_ov_so_far, ov_new, out=max_ov_so_far)
         if use_joint_utility and d_dollars_T is not None and w_dollars_t is not None:
@@ -440,38 +459,37 @@ def _select_sleeve_core(
                 break
             _commit(_pick_best(np.flatnonzero(fm)))
 
-    # Phase 2: Main greedy marginal utility / pure OOS-EV selection
+    # Phase 2: Main greedy marginal utility / pure in-sample EV selection
     stance_capped_players = {
         pid_to_idx[pid] for pid in config.stance_max_exposures if pid in pid_to_idx
     }
     while len(selected) < target_k:
         fm = _feasible_mask(max_overlap_allowed)
         if not np.any(fm):
-            # Step A: relax min_uniques down to 1 unique (max_overlap=8) before relaxing caps
             for rel_ov in range(max_overlap_allowed + 1, 9):
                 fm = _feasible_mask(rel_ov)
                 if np.any(fm):
                     break
         if not np.any(fm):
-            # Step B: if still short of target_k on a narrow slate, gently relax ONLY generic
-            # (non-stance) exposure/stack caps so FanDuel templates never ship with blank rows.
-            # Explicit stance bans & stance MaxPct caps are NEVER relaxed.
             relaxed_ok = False
             for bump in (0.10, 0.20, 0.35, 0.60):
                 for pi in range(n_players):
                     if pi in stance_capped_players:
                         continue
                     base_c = config.max_pitcher_exposure if is_pitcher[pi] else config.max_batter_exposure
-                    player_max_cnt[pi] = max(player_max_cnt[pi], int(math.floor(min(1.0, base_c + bump) * target_k + 1e-9)))
-                stack_max_cnt = max(stack_max_cnt, int(math.floor(min(1.0, config.max_stack_exposure + bump) * target_k + 1e-9)))
+                    player_max_cnt[pi] = max(
+                        player_max_cnt[pi], int(math.floor(min(1.0, base_c + bump) * target_k + 1e-9))
+                    )
+                stack_max_cnt = max(
+                    stack_max_cnt, int(math.floor(min(1.0, config.max_stack_exposure + bump) * target_k + 1e-9))
+                )
                 fm = _feasible_mask(8)
                 if np.any(fm):
                     relaxed_ok = True
                     break
             if not relaxed_ok and not np.array_equal(cand_allowed, base_allowed):
-                # Reopen full non-banned pool if OOS narrowing left fewer than target_k legal combinations
                 cand_allowed = base_allowed.copy()
-                oos_gate_relaxed = True
+                insample_gate_relaxed = True
                 fm = _feasible_mask(8)
                 relaxed_ok = bool(np.any(fm))
             if not relaxed_ok:
@@ -481,7 +499,7 @@ def _select_sleeve_core(
     return _compute_portfolio_metrics(
         selected=selected,
         payout_matrix_mult=payout_matrix_mult,
-        oos_ev_mult=oos_arr,
+        oos_ev_mult=oos_ev_mult,
         lineups_idx=lineups_idx,
         pitcher_idx=pitcher_idx,
         primary_stacks=primary_stacks,
@@ -489,19 +507,21 @@ def _select_sleeve_core(
         membership=membership,
         player_ids=player_ids,
         config=config,
-        method="joint_utility" if use_joint_utility else "pure_oos_ev",
-        oos_gate_relaxed=oos_gate_relaxed,
+        method="joint_utility" if use_joint_utility else "pure_ev",
+        insample_gate_relaxed=insample_gate_relaxed,
     )
 
 
 def select_portfolio_joint_utility(
     payout_matrix_mult: np.ndarray,
-    oos_ev_mult: np.ndarray,
+    oos_ev_mult: Optional[np.ndarray],
     lineups_idx: np.ndarray,
     players_df: pd.DataFrame,
     config: SleeveUtilityConfig,
+    *,
+    insample_ev_mult: Optional[np.ndarray] = None,
 ) -> JointPortfolioResult:
-    """Select a sleeve portfolio maximizing fee-scaled concave utility ``E[log(B + W)]``."""
+    """Select a sleeve portfolio maximizing real-bankroll concave utility ``E[log(B_bankroll + W_dollars)]``."""
     return _select_sleeve_core(
         payout_matrix_mult=payout_matrix_mult,
         oos_ev_mult=oos_ev_mult,
@@ -509,17 +529,20 @@ def select_portfolio_joint_utility(
         players_df=players_df,
         config=config,
         use_joint_utility=True,
+        insample_ev_mult=insample_ev_mult,
     )
 
 
 def select_portfolio_pure_ev(
     payout_matrix_mult: np.ndarray,
-    oos_ev_mult: np.ndarray,
+    oos_ev_mult: Optional[np.ndarray],
     lineups_idx: np.ndarray,
     players_df: pd.DataFrame,
     config: SleeveUtilityConfig,
+    *,
+    insample_ev_mult: Optional[np.ndarray] = None,
 ) -> JointPortfolioResult:
-    """Select a sleeve portfolio maximizing Pure OOS-EV under identical hard caps."""
+    """Select a sleeve portfolio maximizing Pure In-Sample EV under identical hard caps (zero OOS leakage)."""
     return _select_sleeve_core(
         payout_matrix_mult=payout_matrix_mult,
         oos_ev_mult=oos_ev_mult,
@@ -527,13 +550,40 @@ def select_portfolio_pure_ev(
         players_df=players_df,
         config=config,
         use_joint_utility=False,
+        insample_ev_mult=insample_ev_mult,
     )
 
 
+def select_portfolio(
+    payout_matrix_mult: np.ndarray,
+    oos_ev_mult: Optional[np.ndarray],
+    lineups_idx: np.ndarray,
+    players_df: pd.DataFrame,
+    config: SleeveUtilityConfig,
+    *,
+    method: Optional[str] = None,
+    insample_ev_mult: Optional[np.ndarray] = None,
+) -> JointPortfolioResult:
+    """Dispatch sleeve portfolio selection using the OOS-locked default (``pure_ev``) or ``joint_utility``."""
+    chosen = str(method or DEFAULT_SELECTION_METHOD).strip().lower()
+    if chosen == "joint_utility":
+        return select_portfolio_joint_utility(
+            payout_matrix_mult, oos_ev_mult, lineups_idx, players_df, config, insample_ev_mult=insample_ev_mult
+        )
+    if chosen in ("pure_ev", "pure_oos_ev"):
+        return select_portfolio_pure_ev(
+            payout_matrix_mult, oos_ev_mult, lineups_idx, players_df, config, insample_ev_mult=insample_ev_mult
+        )
+    raise ValueError(f"Unknown selection method {chosen!r}; expected 'pure_ev' or 'joint_utility'.")
+
+
 __all__ = [
+    "DEFAULT_BANKROLL_DOLLARS",
+    "DEFAULT_SELECTION_METHOD",
     "DEFAULT_SLEEVE_B_MULT",
     "JointPortfolioResult",
     "SleeveUtilityConfig",
+    "select_portfolio",
     "select_portfolio_joint_utility",
     "select_portfolio_pure_ev",
 ]

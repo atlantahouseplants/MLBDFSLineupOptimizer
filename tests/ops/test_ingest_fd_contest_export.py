@@ -211,3 +211,100 @@ def test_real_fd_desktop_entryname_isolation_and_accented_initialed_names(tmp_pa
     assert dup["unique_lineups"] == 1
     assert dup["duplicate_lineup_pct"] == 1.0
     assert res.field_stats["salary_used_mean"] == 38200.0 or res.field_stats["salary_used_mean"] > 30000.0
+
+
+def test_loso_cv_gate_rejects_overfit_refit_and_aligns_slate_gamma(tmp_path: Path) -> None:
+    """Verify ownership refit uses leave-one-slate-out CV MAE (not in-sample) and aligns slate_gamma."""
+    import fit_ownership_model as fom
+    from slate_optimizer.projection.ownership_model import (
+        DEFAULT_HITTER_WEIGHTS,
+        DEFAULT_PITCHER_WEIGHTS,
+        StructuralOwnershipParams,
+        build_ownership_features,
+        estimate_structural_ownership,
+        save_ownership_params,
+    )
+
+    # 1. Verify slate_gamma temperature alignment across 4-game and 15-game slates
+    rng = np.random.default_rng(2027)
+    true_gamma = 0.25
+    true_h = {k: 0.0 for k in DEFAULT_HITTER_WEIGHTS}
+    true_h["value"] = 0.90
+    true_h["proj_mean"] = 0.60
+    true_p = {k: 0.0 for k in DEFAULT_PITCHER_WEIGHTS}
+    true_p["proj_mean"] = 1.10
+    true_p["k_proj"] = 0.50
+    true_params = StructuralOwnershipParams(
+        hitter_weights=true_h,
+        pitcher_weights=true_p,
+        hitter_temperature=1.0,
+        pitcher_temperature=1.0,
+        slate_gamma=true_gamma,
+    )
+
+    synth_frames = []
+    for day_i in range(1, 13):
+        n_teams = 8 if day_i % 2 == 0 else 20  # mix of 4-game and 10-game slates
+        p_df = _mock_players(n_teams=n_teams)
+        p_df["salary"] = p_df["salary"] + rng.integers(-400, 400, size=len(p_df))
+        p_df["proj_fd_mean"] = p_df["proj_fd_mean"] * rng.uniform(0.85, 1.15, size=len(p_df))
+        feats = build_ownership_features(p_df, p_df)
+        own = estimate_structural_ownership(p_df, p_df, params=true_params, features=feats)
+        feats["date"] = f"2027-08-{day_i:02d}"
+        feats["actual_own"] = feats["fd_player_id"].map(own)
+        synth_frames.append(feats)
+    full_frame = pd.concat(synth_frames, ignore_index=True)
+
+    fitted_h = fom.fit_pool_weights(
+        full_frame[full_frame["player_type"] != "pitcher"],
+        list(DEFAULT_HITTER_WEIGHTS.keys()),
+        ridge=0.1,
+        slate_gamma=true_gamma,
+    )
+    assert fitted_h is not None
+    # Aligned regression recovers the true scale accurately (not distorted by slate_factor!)
+    assert abs(fitted_h["value"] - 0.90) < 0.25
+    assert abs(fitted_h["proj_mean"] - 0.60) < 0.25
+
+    # 2. Verify LOSO-CV gate rejects an overfit refit when current params are already optimal
+    # and actual ownership is pure noisy perturbation around current_params
+    db_path = tmp_path / "slates_loso.db"
+    cfg_dir = tmp_path / "cfg_loso"
+    cfg_dir.mkdir()
+    params_path = cfg_dir / "ownership_model.json"
+    save_ownership_params(true_params, params_path)
+
+    base_players = _mock_players(n_teams=8)
+    last_res = None
+    for day_i in range(1, 11):
+        dt = f"2027-09-{day_i:02d}"
+        p_df = base_players.copy()
+        p_df["salary"] = p_df["salary"] + rng.integers(-300, 300, size=len(p_df))
+        p_df["proj_fd_mean"] = p_df["proj_fd_mean"] * rng.uniform(0.9, 1.1, size=len(p_df))
+        # Generate actuals from true_params + heavy idiosyncratic slate noise so ridge overfits!
+        base_own = estimate_structural_ownership(p_df, p_df, params=true_params)
+        noisy_own = np.clip(base_own.to_numpy() * np.exp(rng.normal(0.0, 0.35, size=len(p_df))), 0.002, 0.50)
+        own_csv = tmp_path / f"own_loso_{dt}.csv"
+        pd.DataFrame(
+            [
+                {"FD ID": pid, "Name": nm, "Own%": f"{ov * 100.0:.2f}%"}
+                for pid, nm, ov in zip(p_df["fd_player_id"], p_df["full_name"], noisy_own)
+            ]
+        ).to_csv(own_csv, index=False)
+        last_res = ingest_fd_contest_export(
+            dt,
+            players_df=p_df,
+            postlock_own_csv=own_csv,
+            tier="quarter_150",
+            db_path=db_path,
+            config_dir=cfg_dir,
+            ownership_params_path=params_path,
+            min_slates_for_refit=10,
+        )
+
+    assert last_res is not None
+    assert last_res.ownership_refit_triggered is True
+    assert last_res.ownership_mae_before is not None and last_res.ownership_mae_after is not None
+    # Ridge overfits the noisy slates -> LOSO-CV MAE is worse than true_params -> gate MUST reject!
+    assert last_res.ownership_mae_after >= last_res.ownership_mae_before
+    assert last_res.ownership_refit_written is False

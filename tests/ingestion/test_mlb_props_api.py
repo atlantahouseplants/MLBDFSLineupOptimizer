@@ -145,3 +145,112 @@ def test_fetch_mlb_props_frame_offline_graceful_fallback(monkeypatch) -> None:
     assert isinstance(df, pd.DataFrame)
     assert df.empty
     assert {"player_name", "canonical_name", "market", "line", "fair_over_prob"}.issubset(df.columns)
+
+
+def test_negbin_tb_inversion_zero_penalty_on_high_bb_sb_and_team_role_disambiguation() -> None:
+    """Verify NegBin(var/mean=2.4) TB inversion, pure stat-for-stat zero penalty on high-BB/SB batters,
+    and (canonical_name, team, role) disambiguation."""
+    from scipy.stats import nbinom
+
+    # 1. Exact NegBin(d=2.4) inversion matches scipy nbinom.sf
+    d = mpa.TB_DISPERSION_VAR_OVER_MEAN
+    assert abs(d - 2.4) < 1e-9
+    for line_val, p_over in ((0.5, 0.62), (1.5, 0.42), (2.5, 0.24)):
+        mu = mpa.negbin_mean_from_over(line_val, p_over, dispersion=d)
+        implied = float(nbinom.sf(int(line_val), mu / (d - 1.0), 1.0 / d))
+        assert abs(implied - p_over) < 1e-4
+    # Overdispersed TB inversion gives higher mean than Poisson for over 1.5 @ 42%
+    assert mpa.negbin_mean_from_over(1.5, 0.42, dispersion=2.4) > mpa.poisson_mean_from_over(1.5, 0.42)
+
+    # 2. High-BB/SB batter (high proj_fd_mean=16.5 despite ordinary hit/HR probs):
+    # When sportsbook TB & HRR means exactly equal BPP stat means -> ZERO penalty!
+    hit_p, hr_p, bpp_runs = 0.65, 0.10, 0.70
+    hit_m = -np.log(1.0 - hit_p)
+    hr_m = -np.log(1.0 - hr_p)
+    bpp_tb = 4.0 * hr_m + 1.28 * max(0.0, hit_m - hr_m)
+    bpp_hrr = hit_m + bpp_runs + 0.95 * bpp_runs
+    # Compute exact fair_over_prob corresponding to bpp_tb and bpp_hrr under NegBin
+    p_over_tb_exact = float(nbinom.sf(1, bpp_tb / (d - 1.0), 1.0 / d))
+    d_hrr = mpa.HRR_DISPERSION_VAR_OVER_MEAN
+    p_over_hrr_exact = float(nbinom.sf(1, bpp_hrr / (d_hrr - 1.0), 1.0 / d_hrr))
+
+    players = pd.DataFrame(
+        [
+            {
+                "fd_player_id": "soto",
+                "full_name": "Juan Soto",
+                "team_code": "NYM",
+                "player_type": "batter",
+                "proj_fd_mean": 16.5,  # inflated by elite BB + SB!
+                "proj_fd_ownership": 0.20,
+                "bpp_hit_probability": hit_p,
+                "bpp_home_run_probability": hr_p,
+                "bpp_runs": bpp_runs,
+            },
+            # Same-name disambiguation: Will Smith (LAD batter) vs Will Smith (KC pitcher)
+            {
+                "fd_player_id": "ws_bat",
+                "full_name": "Will Smith",
+                "team_code": "LAD",
+                "player_type": "batter",
+                "proj_fd_mean": 10.5,
+                "proj_fd_ownership": 0.10,
+                "bpp_hit_probability": 0.64,
+                "bpp_home_run_probability": 0.12,
+                "bpp_runs": 0.55,
+            },
+            {
+                "fd_player_id": "ws_pit",
+                "full_name": "Will Smith",
+                "team_code": "KC",
+                "player_type": "pitcher",
+                "proj_fd_mean": 28.0,
+                "proj_fd_ownership": 0.05,
+                "bpp_strikeouts": 5.0,
+                "bpp_innings": 5.0,
+            },
+            # Same-name same-role different-team disambiguation: Max Muncy (LAD) vs Max Muncy (ATH)
+            {
+                "fd_player_id": "mm_lad",
+                "full_name": "Max Muncy",
+                "team_code": "LAD",
+                "player_type": "batter",
+                "proj_fd_mean": 11.0,
+                "proj_fd_ownership": 0.12,
+                "bpp_hit_probability": 0.60,
+                "bpp_home_run_probability": 0.15,
+                "bpp_runs": 0.60,
+            },
+            {
+                "fd_player_id": "mm_ath",
+                "full_name": "Max Muncy",
+                "team_code": "ATH",
+                "player_type": "batter",
+                "proj_fd_mean": 8.0,
+                "proj_fd_ownership": 0.03,
+                "bpp_hit_probability": 0.55,
+                "bpp_home_run_probability": 0.06,
+                "bpp_runs": 0.40,
+            },
+        ]
+    )
+    props = pd.DataFrame(
+        [
+            {"player_name": "Juan Soto", "team": "NYM", "market": "batter_tb", "open_line": 1.5, "line": 1.5, "fair_over_prob": p_over_tb_exact},
+            {"player_name": "Juan Soto", "team": "NYM", "market": "batter_hrr", "open_line": 1.5, "line": 1.5, "fair_over_prob": p_over_hrr_exact},
+            # Only KC Will Smith (pitcher) has Ks prop; LAD Will Smith has NO batter props -> LAD must stay exact baseline!
+            {"player_name": "Will Smith", "team": "KC", "market": "pitcher_ks", "open_line": 6.5, "line": 6.5, "fair_over_prob": 0.60},
+            # Only LAD Max Muncy has a bullish HR prop -> ATH Max Muncy must NOT be contaminated!
+            {"player_name": "Max Muncy", "team": "LAD", "market": "batter_hr", "open_line": 0.5, "line": 0.5, "fair_over_prob": 0.30},
+        ]
+    )
+    out, stats = mpa.apply_mlb_props_blend(players, props)
+    # Juan Soto receives ZERO penalty despite high BB/SB proj=16.5 (pure stat-for-stat agreement!)
+    assert abs(float(out.loc[0, "proj_market_anchored"]) - 16.5) < 1e-3
+    # Will Smith (LAD batter) untouched; Will Smith (KC pitcher) adjusted up for bullish K prop
+    assert float(out.loc[1, "proj_market_anchored"]) == 10.5
+    assert float(out.loc[2, "proj_market_anchored"]) > 28.0
+    # Max Muncy (LAD) adjusted up; Max Muncy (ATH) strictly untouched!
+    assert float(out.loc[3, "proj_market_anchored"]) > 11.0
+    assert float(out.loc[4, "proj_market_anchored"]) == 8.0
+    assert stats == {"matched_pitchers": 1, "matched_batters": 2, "total_matched": 3}

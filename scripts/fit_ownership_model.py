@@ -79,8 +79,27 @@ def _zscore_within(df: pd.DataFrame, columns: list[str], group_col: str) -> pd.D
     return out
 
 
-def fit_pool_weights(pool_df: pd.DataFrame, feature_names: list[str], ridge: float = 1.0) -> dict[str, float] | None:
-    """Ridge regression of log(actual ownership) on z-features with slate fixed effects."""
+def _slate_factor_series(df: pd.DataFrame, slate_gamma: float) -> np.ndarray:
+    """Compute per-row ``(games / 8.0) ** slate_gamma`` clipped identically to ``estimate_structural_ownership``."""
+    if "games" in df.columns:
+        games = pd.to_numeric(df["games"], errors="coerce").fillna(8.0).clip(lower=1.0).to_numpy(dtype=float)
+    else:
+        games = np.full(len(df), 8.0, dtype=float)
+    return np.clip(np.power(games / 8.0, float(slate_gamma)), 0.70, 1.35)
+
+
+def fit_pool_weights(
+    pool_df: pd.DataFrame,
+    feature_names: list[str],
+    ridge: float = 1.0,
+    slate_gamma: float = 0.25,
+) -> dict[str, float] | None:
+    """Ridge regression of log(actual ownership) on slate_gamma-scaled z-features with slate fixed effects.
+
+    Aligns exact temperature scaling with ``StructuralOwnershipParams`` /
+    ``estimate_structural_ownership``, where logits are divided by
+    ``temperature * clip((games / 8.0) ** slate_gamma, 0.70, 1.35)``.
+    """
     data = pool_df.dropna(subset=["actual_own"]).copy()
     data = data[pd.to_numeric(data["actual_own"], errors="coerce").notna()]
     if "viable" in data.columns:
@@ -90,6 +109,11 @@ def fit_pool_weights(pool_df: pd.DataFrame, feature_names: list[str], ridge: flo
         return None
     data["_y"] = np.log(pd.to_numeric(data["actual_own"], errors="coerce").clip(lower=MIN_ACTUAL_OWN))
     data = _zscore_within(data, feature_names, "date")
+    # Apply exact inverse slate_factor scaling to z-features so fitted weights match
+    # estimate_structural_ownership's softmax(w·z / (1.0 * slate_factor))!
+    slate_factor = _slate_factor_series(data, slate_gamma)
+    for col in feature_names:
+        data[col] = data[col].to_numpy(dtype=float) / slate_factor
     # Within transformation: demean y and X per slate to absorb slate-level effects.
     data["_y"] = data["_y"] - data.groupby("date")["_y"].transform("mean")
     X = data[feature_names].to_numpy(dtype=float)
@@ -100,6 +124,58 @@ def fit_pool_weights(pool_df: pd.DataFrame, feature_names: list[str], ridge: flo
     if not np.all(np.isfinite(coef)):
         return None
     return {name: float(value) for name, value in zip(feature_names, coef)}
+
+
+def evaluate_loso_cv(
+    frame: pd.DataFrame,
+    current_params: StructuralOwnershipParams,
+    *,
+    ridge: float = 1.0,
+    slate_gamma: float | None = None,
+) -> tuple[float, float]:
+    """Leave-one-slate-out CV comparing ``current_params`` vs out-of-fold ridge refit on MAE.
+
+    Returns ``(loso_mae_before, loso_mae_after)`` evaluated strictly on held-out slates.
+    """
+    eff_gamma = float(current_params.slate_gamma if slate_gamma is None else slate_gamma)
+    with_act = frame[pd.to_numeric(frame["actual_own"], errors="coerce").notna()].copy()
+    hitter_features = list(DEFAULT_HITTER_WEIGHTS.keys())
+    pitcher_features = list(DEFAULT_PITCHER_WEIGHTS.keys())
+
+    # Only evaluate slates with >= 20 recorded actual ownership rows
+    valid_dates = [
+        str(dt)
+        for dt, grp in with_act.groupby("date", sort=True)
+        if pd.to_numeric(grp["actual_own"], errors="coerce").notna().sum() >= 20
+    ]
+    if len(valid_dates) < 2:
+        return float("nan"), float("nan")
+
+    before_errs: list[float] = []
+    after_errs: list[float] = []
+    for holdout_dt in valid_dates:
+        tr = with_act[with_act["date"].astype(str) != holdout_dt]
+        te = frame[frame["date"].astype(str) == holdout_dt]
+        h_w = fit_pool_weights(tr[tr["player_type"] != "pitcher"], hitter_features, ridge=ridge, slate_gamma=eff_gamma)
+        p_w = fit_pool_weights(tr[tr["player_type"] == "pitcher"], pitcher_features, ridge=ridge, slate_gamma=eff_gamma)
+        if h_w is None or p_w is None:
+            continue
+        fold_params = StructuralOwnershipParams(
+            hitter_weights=h_w,
+            pitcher_weights=p_w,
+            hitter_temperature=1.0,
+            pitcher_temperature=1.0,
+            slate_gamma=eff_gamma,
+        )
+        err_before = evaluate_params(te, current_params)
+        err_after = evaluate_params(te, fold_params)
+        if np.isfinite(err_before) and np.isfinite(err_after):
+            before_errs.append(float(err_before))
+            after_errs.append(float(err_after))
+
+    if not before_errs or not after_errs:
+        return float("nan"), float("nan")
+    return float(np.mean(before_errs)), float(np.mean(after_errs))
 
 
 def evaluate_params(frame: pd.DataFrame, params: StructuralOwnershipParams) -> float:
@@ -153,10 +229,12 @@ def main() -> None:
     hitter_features = list(DEFAULT_HITTER_WEIGHTS.keys())
     pitcher_features = list(DEFAULT_PITCHER_WEIGHTS.keys())
 
+    current = load_ownership_params(args.out)
+    eff_gamma = float(current.slate_gamma)
     hitters = with_actuals[with_actuals["player_type"] != "pitcher"]
     pitchers = with_actuals[with_actuals["player_type"] == "pitcher"]
-    hitter_weights = fit_pool_weights(hitters, hitter_features, ridge=args.ridge)
-    pitcher_weights = fit_pool_weights(pitchers, pitcher_features, ridge=args.ridge)
+    hitter_weights = fit_pool_weights(hitters, hitter_features, ridge=args.ridge, slate_gamma=eff_gamma)
+    pitcher_weights = fit_pool_weights(pitchers, pitcher_features, ridge=args.ridge, slate_gamma=eff_gamma)
     if hitter_weights is None or pitcher_weights is None:
         print("Not enough rows with actual ownership in one of the pools; aborting fit.")
         return
@@ -166,22 +244,21 @@ def main() -> None:
         pitcher_weights=pitcher_weights,
         hitter_temperature=1.0,
         pitcher_temperature=1.0,
+        slate_gamma=eff_gamma,
         fitted_at=datetime.now().isoformat(timespec="seconds"),
         slates_used=len(slates),
     )
 
-    current = load_ownership_params(args.out)
-    current_mae = evaluate_params(frame, current)
-    fitted_mae = evaluate_params(frame, fitted)
+    loso_mae_before, loso_mae_after = evaluate_loso_cv(frame, current, ridge=args.ridge, slate_gamma=eff_gamma)
     print(f"\nHitter weights:  {json.dumps(hitter_weights, indent=2)}")
     print(f"Pitcher weights: {json.dumps(pitcher_weights, indent=2)}")
-    print(f"\nHistorical ownership MAE — current params: {current_mae:.4f}, refit: {fitted_mae:.4f}")
+    print(f"\nLOSO-CV ownership MAE — current params: {loso_mae_before:.4f}, refit: {loso_mae_after:.4f}")
 
     if args.dry_run:
         print("Dry run: nothing written.")
         return
-    if not args.force and not (fitted_mae < current_mae):
-        print("Refit did not beat current params; keeping existing configuration (use --force to override).")
+    if not args.force and not (np.isfinite(loso_mae_after) and np.isfinite(loso_mae_before) and loso_mae_after < loso_mae_before):
+        print("Refit did not beat current params on LOSO-CV MAE; keeping existing configuration (use --force to override).")
         return
     save_ownership_params(fitted, args.out)
     print(f"Wrote learned parameters to {args.out}")

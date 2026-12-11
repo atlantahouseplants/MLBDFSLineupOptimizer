@@ -153,3 +153,48 @@ def test_run_backtest_end_to_end(season):
     assert hitters.loc["raw_bpp", "rmse"] <= hitters.loc["legacy_dashboard", "rmse"]
     assert hitters.loc["only_batting_order", "slope"] < hitters.loc["raw_bpp", "slope"]
     assert not result.player_games.empty and "proj_raw_bpp" in result.player_games.columns
+
+
+def test_postlock_vegas_mtime_masked_to_nan_and_clean_vs_postlock_separation(season):
+    """Verify separate vegas_path mtime checking masks post-lock vegas_* to NaN,
+    and summarize() separates clean_prelock from postlock_slates and supports non-oracle starters."""
+    import os
+    from datetime import datetime
+    from slate_optimizer.analysis.projection_backtest import summarize
+
+    live_dir, actuals_dir, dates = season
+    dt0 = dates[0]
+
+    # Case 1: batters snapshot pre-lock (18:00), vegas snapshot post-lock (21:00) -> vegas_* MUST be masked to NaN!
+    frame_leaked = build_slate_frame(dt0, live_dir, snapshot_minutes=18 * 60, vegas_snapshot_minutes=21 * 60)
+    assert not frame_leaked["pregame_snapshot"].any()
+    for vc in ("vegas_game_total", "vegas_team_total", "vegas_opponent_total", "vegas_moneyline", "vegas_implied_win_prob"):
+        assert frame_leaked[vc].isna().all(), f"{vc} leaked on post-lock vegas snapshot!"
+
+    # Case 2: file mtime test (batters saved at 17:00 on slate date, vegas saved at 21:30 on slate date)
+    y, m, d = (int(x) for x in dt0.split("-"))
+    t_pre = datetime(y, m, d, 17, 0).timestamp()
+    t_post = datetime(y, m, d, 21, 30).timestamp()
+    os.utime(live_dir / f"bpp_batters_{dt0}.csv", (t_pre, t_pre))
+    os.utime(live_dir / f"vegas_lines_{dt0}.csv", (t_post, t_post))
+    frame_mtime = build_slate_frame(dt0, live_dir)
+    assert not frame_mtime["pregame_snapshot"].any()
+    assert frame_mtime["vegas_team_total"].isna().all()
+
+    # Case 3: clean_prelock vs postlock_slates separation + non-oracle starters_mode
+    res = run_backtest(live_dir, actuals_dir, bootstrap_reps=50)
+    pg = res.player_games.copy()
+    # Mark first 2 dates as postlock (False) and rest as clean prelock (True)
+    pg["pregame_snapshot"] = ~pg["date"].isin(dates[:2])
+    # Mark 2 players as scratched (actual_started=False, actual_fd_points=NaN) to test non-oracle mode
+    pg.loc[pg.index[:2], "actual_started"] = False
+    pg.loc[pg.index[:2], "actual_fd_points"] = np.nan
+
+    summ = summarize(pg, bootstrap_reps=30, starters_mode="actual")
+    assert "clean_prelock" in set(summ["subset"])
+    assert "postlock_slates" in set(summ["subset"])
+
+    summ_non_oracle = summarize(pg, bootstrap_reps=30, starters_mode="prelock_projected")
+    n_oracle = int(summ[(summ["role"] == "batter") & (summ["subset"] == "all") & (summ["variant"] == "raw_bpp")]["n"].iloc[0])
+    n_non_oracle = int(summ_non_oracle[(summ_non_oracle["role"] == "batter") & (summ_non_oracle["subset"] == "all") & (summ_non_oracle["variant"] == "raw_bpp")]["n"].iloc[0])
+    assert n_non_oracle == n_oracle + 2

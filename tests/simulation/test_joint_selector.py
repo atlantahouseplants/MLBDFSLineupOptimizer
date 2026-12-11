@@ -73,7 +73,7 @@ def test_joint_utility_diversifies_correlated_clusters_better_than_pure_ev() -> 
         sleeve_tier="quarter_150",
         entry_fee=0.25,
         n_lineups=12,
-        b_mult=1.0,
+        bankroll_dollars=3.0,
         max_pitcher_exposure=0.75,
         max_batter_exposure=0.80,
         max_stack_exposure=0.75,
@@ -91,26 +91,50 @@ def test_joint_utility_diversifies_correlated_clusters_better_than_pure_ev() -> 
     assert res_ju.unique_primary_stacks >= res_ev.unique_primary_stacks
 
 
-def test_fee_scale_invariance_and_stance_caps_floors() -> None:
+def test_bankroll_dollars_non_cancellation_and_stance_caps_floors() -> None:
+    """Verify entry_fee does NOT cancel algebraically out of E[log(B_bankroll + W_dollars)],
+    and stance bans/floors are strictly honored."""
     players, lu_idx, payouts, oos_ev = _synthetic_pool_and_payouts()
 
-    cfg_nickel = SleeveUtilityConfig(
+    # Fixed real dollar bankroll $100: compare $0.05 entry fee (W << B -> nearly linear/EV-seeking)
+    # vs $50.00 entry fee (W >> B -> strong concave diversification across disjoint draw clusters!).
+    cfg_small_fee = SleeveUtilityConfig(
         sleeve_tier="nickel_150",
         entry_fee=0.05,
-        n_lineups=10,
-        b_mult=2.0,
-        max_pitcher_exposure=0.40,
-        max_batter_exposure=0.50,
-        max_stack_exposure=0.40,
-        stance_min_exposures={"P3": 0.30},
-        stance_max_exposures={"P0": 0.0},  # hard ban P0
+        n_lineups=12,
+        bankroll_dollars=100.0,
+        max_pitcher_exposure=0.75,
+        max_batter_exposure=0.80,
+        max_stack_exposure=0.75,
+        min_uniques=1,
         device="cpu",
     )
-    cfg_high = SleeveUtilityConfig(
+    cfg_large_fee = SleeveUtilityConfig(
         sleeve_tier="se_20max",
-        entry_fee=5.00,
+        entry_fee=50.0,
+        n_lineups=12,
+        bankroll_dollars=100.0,
+        max_pitcher_exposure=0.75,
+        max_batter_exposure=0.80,
+        max_stack_exposure=0.75,
+        min_uniques=1,
+        device="cpu",
+    )
+    r_small = select_portfolio_joint_utility(payouts, oos_ev, lu_idx, players, cfg_small_fee)
+    r_large = select_portfolio_joint_utility(payouts, oos_ev, lu_idx, players, cfg_large_fee)
+
+    # entry_fee does NOT cancel out: at fixed bankroll=$100, $50 fee diversifies MUCH more than $0.05 fee!
+    assert r_small.b_dollars == 100.0
+    assert r_large.b_dollars == 100.0
+    assert r_large.selected_indices != r_small.selected_indices
+    assert r_large.p_profit > r_small.p_profit
+
+    # Stance ban (P0 == 0%) and stance floor (P3 >= 30%) strictly honored
+    cfg_stance = SleeveUtilityConfig(
+        sleeve_tier="quarter_150",
+        entry_fee=0.25,
         n_lineups=10,
-        b_mult=2.0,
+        bankroll_dollars=500.0,
         max_pitcher_exposure=0.40,
         max_batter_exposure=0.50,
         max_stack_exposure=0.40,
@@ -118,42 +142,45 @@ def test_fee_scale_invariance_and_stance_caps_floors() -> None:
         stance_max_exposures={"P0": 0.0},
         device="cpu",
     )
-
-    r_low = select_portfolio_joint_utility(payouts, oos_ev, lu_idx, players, cfg_nickel)
-    r_high = select_portfolio_joint_utility(payouts, oos_ev, lu_idx, players, cfg_high)
-
-    # Unitless b_mult produces identical lineup choices across entry fees while scaling dollars 100x
-    assert r_low.selected_indices == r_high.selected_indices
-    assert abs(r_high.buyin_dollars - 100.0 * r_low.buyin_dollars) < 1e-6
-    assert abs(r_high.portfolio_ev_dollars - 100.0 * r_low.portfolio_ev_dollars) < 1e-3
-
-    # Stance ban (P0 == 0%) and stance floor (P3 >= 30%) strictly honored
-    assert r_low.stance_caps_respected is True
-    assert r_low.stance_floors_met is True
-    sel_ps = [int(lu_idx[i, 0]) for i in r_low.selected_indices]
+    r_st = select_portfolio_joint_utility(payouts, oos_ev, lu_idx, players, cfg_stance)
+    assert r_st.stance_caps_respected is True
+    assert r_st.stance_floors_met is True
+    sel_ps = [int(lu_idx[i, 0]) for i in r_st.selected_indices]
     assert 0 not in sel_ps
     assert sel_ps.count(3) >= 3
 
 
-def test_active_oos_ev_gate_filters_high_insample_low_oos_candidate() -> None:
+def test_zero_oos_in_selection_leakage_for_both_selectors() -> None:
+    """Mutating oos_ev_mult arbitrarily MUST NOT alter selected_indices for joint_utility OR pure_ev."""
     players, lu_idx, payouts, oos_ev = _synthetic_pool_and_payouts()
-    # Inflate candidate 0 in-sample payout dramatically, but give it a terrible unseen OOS EV (0.20)
-    payouts_mod = payouts.copy()
-    payouts_mod[:, 0] = 25.0
-    oos_mod = oos_ev.copy()
-    oos_mod[0] = 0.20
+    oos_zeros = np.zeros_like(oos_ev)
+    oos_inverted = 5.0 - oos_ev
+    rng = np.random.default_rng(12345)
+    oos_noise = rng.uniform(0.0, 10.0, size=len(oos_ev))
 
     cfg = SleeveUtilityConfig(
         sleeve_tier="quarter_150",
         entry_fee=0.25,
         n_lineups=10,
-        b_mult=2.0,
+        bankroll_dollars=100.0,
         max_pitcher_exposure=0.50,
         max_batter_exposure=0.60,
         max_stack_exposure=0.50,
         device="cpu",
     )
-    assert cfg.oos_ev_floor >= 0.80  # Active by default
-    res = select_portfolio_joint_utility(payouts_mod, oos_mod, lu_idx, players, cfg)
-    assert res.n_selected == 10
-    assert 0 not in res.selected_indices  # Excluded strictly by unseen OOS EV gate!
+
+    ju_base = select_portfolio_joint_utility(payouts, oos_ev, lu_idx, players, cfg)
+    ju_zero = select_portfolio_joint_utility(payouts, oos_zeros, lu_idx, players, cfg)
+    ju_inv = select_portfolio_joint_utility(payouts, oos_inverted, lu_idx, players, cfg)
+    ju_noise = select_portfolio_joint_utility(payouts, oos_noise, lu_idx, players, cfg)
+
+    assert ju_base.selected_indices == ju_zero.selected_indices == ju_inv.selected_indices == ju_noise.selected_indices
+    # Post-selection diagnostic accurately reports the OOS EV of the chosen portfolio
+    assert ju_zero.oos_mean_ev_mult == 0.0
+    assert abs(ju_noise.oos_mean_ev_mult - float(np.mean(oos_noise[ju_noise.selected_indices]))) < 1e-6
+
+    ev_base = select_portfolio_pure_ev(payouts, oos_ev, lu_idx, players, cfg)
+    ev_zero = select_portfolio_pure_ev(payouts, oos_zeros, lu_idx, players, cfg)
+    ev_inv = select_portfolio_pure_ev(payouts, oos_inverted, lu_idx, players, cfg)
+    assert ev_base.selected_indices == ev_zero.selected_indices == ev_inv.selected_indices
+    assert ev_zero.oos_mean_ev_mult == 0.0

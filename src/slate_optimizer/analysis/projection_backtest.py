@@ -94,6 +94,7 @@ def build_slate_frame(
     date: str,
     live_dir: Path | str,
     snapshot_minutes: Optional[float] = None,
+    vegas_snapshot_minutes: Optional[float] = None,
 ) -> pd.DataFrame:
     """One row per projected player, in the column contract baseline.py expects.
 
@@ -114,6 +115,7 @@ def build_slate_frame(
     games = pd.read_csv(games_path) if games_path.exists() else pd.DataFrame()
     teams = pd.read_csv(teams_path) if teams_path.exists() else pd.DataFrame()
 
+    explicit_snapshot = snapshot_minutes is not None
     if snapshot_minutes is None:
         snapshot_minutes = _snapshot_minutes(batters_path, date)
 
@@ -250,11 +252,41 @@ def build_slate_frame(
 
     # A line fetched after first pitch is an in-play number that already knows
     # part of the result - using it would flatter every Vegas variant.
+    # Check vegas_path mtime separately from batters_path when not explicitly overridden.
+    if vegas_snapshot_minutes is None:
+        if explicit_snapshot:
+            vegas_snapshot_minutes = snapshot_minutes
+        elif vegas_path.exists():
+            vegas_snapshot_minutes = _snapshot_minutes(vegas_path, date)
+        else:
+            vegas_snapshot_minutes = float("nan")
+
     frame["snapshot_minutes"] = snapshot_minutes
-    if snapshot_minutes is None or not np.isfinite(snapshot_minutes):
-        frame["pregame_snapshot"] = False if snapshot_minutes == float("inf") else np.nan
+    frame["vegas_snapshot_minutes"] = vegas_snapshot_minutes
+
+    def _pregame_flag(snap_min: Optional[float]) -> pd.Series:
+        if snap_min is None or not np.isfinite(snap_min):
+            return pd.Series(False if snap_min == float("inf") else np.nan, index=frame.index)
+        return frame["game_start_minutes"] > float(snap_min)
+
+    bpp_pre = _pregame_flag(snapshot_minutes)
+    if merged_vegas:
+        veg_pre = _pregame_flag(vegas_snapshot_minutes)
+        # Strict pre-game requires BOTH batters and Vegas snapshot before first pitch
+        frame["pregame_snapshot"] = np.where(
+            bpp_pre.isna() | veg_pre.isna(),
+            np.nan,
+            (bpp_pre == True) & (veg_pre == True),  # noqa: E712
+        )
     else:
-        frame["pregame_snapshot"] = frame["game_start_minutes"] > float(snapshot_minutes)
+        frame["pregame_snapshot"] = bpp_pre
+
+    # Mask ALL vegas_* columns to NaN whenever pregame_snapshot != True to prevent post-lock leakage
+    not_pregame = frame["pregame_snapshot"] != True  # noqa: E712
+    if bool(not_pregame.any()):
+        for column in vegas_cols:
+            if column in frame.columns:
+                frame.loc[not_pregame, column] = np.nan
 
     frame["fd_player_id"] = (
         frame["mlb_id"].astype(str) + "-" + frame["game_pk"].astype(str) + "-" + frame["player_type"].str[0]
@@ -511,18 +543,57 @@ def build_player_games(
     return pd.concat(frames, ignore_index=True, sort=False)
 
 
+def classify_prelock_dates(player_games: pd.DataFrame, min_pregame_share: float = 0.50) -> tuple[List[str], List[str]]:
+    """Split backtest dates into ``(clean_prelock_dates, postlock_dates)`` by pregame snapshot share."""
+    if player_games.empty or "date" not in player_games.columns:
+        return [], []
+    clean: List[str] = []
+    postlock: List[str] = []
+    for dt, grp in player_games.groupby(player_games["date"].astype(str), sort=True):
+        if "pregame_snapshot" not in grp.columns:
+            clean.append(str(dt))
+            continue
+        share = float((grp["pregame_snapshot"] == True).mean())  # noqa: E712
+        if share >= float(min_pregame_share):
+            clean.append(str(dt))
+        else:
+            postlock.append(str(dt))
+    return clean, postlock
+
+
 def summarize(
     player_games: pd.DataFrame,
     variants: Optional[Sequence[Variant]] = None,
     reference: str = "raw_bpp",
     bootstrap_reps: int = 2000,
+    starters_mode: str = "actual",
 ) -> pd.DataFrame:
-    """Per-variant, per-role accuracy table with clustered-bootstrap deltas."""
+    """Per-variant, per-role accuracy table with clustered-bootstrap deltas.
+
+    Separates ``clean_prelock`` slates from ``postlock`` (e.g. Sunday post-lock) slates
+    and supports non-oracle ``starters_mode="prelock_projected"`` evaluation (keeping
+    pre-lock confirmed/projected starters and scoring unplayed scratches as 0.0 actuals).
+    """
     variants = list(variants) if variants is not None else default_variants()
     if player_games.empty:
         return pd.DataFrame()
     rows = []
-    started = player_games[player_games["actual_started"] & player_games["bpp_points_fd"].notna()]
+    work_pg = player_games.copy()
+    if starters_mode == "prelock_projected":
+        # Non-oracle pre-lock starter filter: do NOT peek at actual_started
+        conf_or_proj = (
+            work_pg.get("is_confirmed_lineup", pd.Series(False, index=work_pg.index)).fillna(False).astype(bool)
+            | (pd.to_numeric(work_pg.get("bpp_points_fd"), errors="coerce").fillna(0.0) > 0.0)
+        )
+        started = work_pg[conf_or_proj & work_pg["bpp_points_fd"].notna()].copy()
+        started["actual_fd_points"] = pd.to_numeric(started["actual_fd_points"], errors="coerce").fillna(0.0)
+    else:
+        started = work_pg[work_pg["actual_started"] & work_pg["bpp_points_fd"].notna()].copy()
+
+    clean_dates, postlock_dates = classify_prelock_dates(started)
+    clean_set = set(clean_dates)
+    postlock_set = set(postlock_dates)
+
     for role in ("batter", "pitcher"):
         role_df = started[started["player_type"] == role]
         for variant in variants:
@@ -536,6 +607,10 @@ def summarize(
             pregame = role_df[role_df["pregame_snapshot"] == True]  # noqa: E712
             pregame = pregame[pregame["vegas_team_total"].notna()]
             subsets.append(("pregame_vegas", pregame))
+            if clean_set:
+                subsets.append(("clean_prelock", role_df[role_df["date"].astype(str).isin(clean_set)]))
+            if postlock_set:
+                subsets.append(("postlock_slates", role_df[role_df["date"].astype(str).isin(postlock_set)]))
             for subset_name, subset in subsets:
                 if subset.empty:
                     continue
@@ -612,6 +687,7 @@ __all__ = [
     "Variant",
     "build_player_games",
     "build_slate_frame",
+    "classify_prelock_dates",
     "default_variants",
     "game_start_minutes",
     "join_actuals",

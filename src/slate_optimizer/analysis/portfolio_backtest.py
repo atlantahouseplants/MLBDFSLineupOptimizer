@@ -61,6 +61,26 @@ class PortfolioBacktestReport:
     total_elapsed_seconds: float
 
 
+def classify_prelock_slates(
+    joined_df: pd.DataFrame,
+    min_pregame_share: float = 0.50,
+) -> Tuple[List[str], List[str]]:
+    """Split matched backtest dates into ``(clean_prelock_dates, postlock_dates)``."""
+    sm = joined_df[joined_df["salary_matched"].fillna(False).astype(bool)]
+    clean: List[str] = []
+    postlock: List[str] = []
+    for dt, grp in sm.groupby(sm["date"].astype(str), sort=True):
+        if "pregame_snapshot" not in grp.columns:
+            clean.append(str(dt))
+            continue
+        share = float((grp["pregame_snapshot"] == True).mean())  # noqa: E712
+        if share >= float(min_pregame_share):
+            clean.append(str(dt))
+        else:
+            postlock.append(str(dt))
+    return clean, postlock
+
+
 def prepare_backtest_slate_pool(
     joined_df: pd.DataFrame,
     date: str,
@@ -69,20 +89,48 @@ def prepare_backtest_slate_pool(
     pitcher_max_exposure: float = 0.45,
     batter_max_exposure: float = 0.55,
     starters_only: bool = True,
+    non_oracle_starters: bool = False,
+    mask_postlock_vegas: bool = True,
 ) -> pd.DataFrame:
-    """Build a solver-ready FanDuel MLB pool for one historical backtest date."""
+    """Build a solver-ready FanDuel MLB pool for one historical backtest date.
+
+    - When ``mask_postlock_vegas=True`` (default), masks all ``vegas_*`` columns to NaN
+      on any row where ``pregame_snapshot != True`` (preventing in-play Vegas leakage).
+    - When ``non_oracle_starters=True``, avoids peeking at ``actual_started``: keeps all
+      pre-lock confirmed/projected starters (``is_confirmed_lineup`` or ``bpp_points_fd > 0``)
+      and scores players who did not actually play as ``0.0`` actual points.
+    """
     mask = (
         (joined_df["date"].astype(str) == str(date))
         & (joined_df["in_fd_slate"].fillna(False).astype(bool))
         & (joined_df["salary_matched"].fillna(False).astype(bool))
         & (pd.to_numeric(joined_df["salary"], errors="coerce").fillna(0) > 0)
     )
-    if starters_only and "actual_started" in joined_df.columns:
+    if non_oracle_starters:
+        # Non-oracle starter pool: never filter on post-game actual_started!
+        is_conf = (
+            joined_df["is_confirmed_lineup"].fillna(False).astype(bool)
+            if "is_confirmed_lineup" in joined_df.columns
+            else pd.Series(False, index=joined_df.index)
+        )
+        has_bpp = pd.to_numeric(joined_df.get("bpp_points_fd"), errors="coerce").fillna(0.0) > 0.0
+        mask &= is_conf | has_bpp
+    elif starters_only and "actual_started" in joined_df.columns:
         mask &= joined_df["actual_started"].fillna(False).astype(bool)
 
     pool = joined_df.loc[mask].copy().reset_index(drop=True)
     if pool.empty:
         return pool
+
+    # Mask post-lock Vegas columns to NaN so in-play lines never leak into backtests
+    if mask_postlock_vegas and "pregame_snapshot" in pool.columns:
+        postlock_m = pool["pregame_snapshot"] != True  # noqa: E712
+        if bool(postlock_m.any()):
+            for col in [c for c in pool.columns if c.startswith("vegas_")]:
+                pool.loc[postlock_m, col] = np.nan
+            # Also fall back to raw BPP on post-lock rows if proj_col used leaked Vegas
+            if "proj_raw_bpp" in pool.columns and proj_col in pool.columns and proj_col != "proj_raw_bpp":
+                pool.loc[postlock_m, proj_col] = pool.loc[postlock_m, "proj_raw_bpp"]
 
     pool["fd_player_id"] = pool["fd_player_id"].astype(str).str.strip()
     pool["player_type"] = pool["player_type"].astype(str).str.lower().str.strip()
@@ -356,8 +404,9 @@ def run_portfolio_backtest(
     num_lineups: int = 20,
     dates: Optional[Sequence[str]] = None,
     max_workers: int = 1,
+    non_oracle_starters: bool = False,
 ) -> PortfolioBacktestReport:
-    """Run real-salary portfolio backtest across all matched 2026 dates."""
+    """Run real-salary portfolio backtest across matched 2026 dates with clean pre-lock separation."""
     t_start = time.perf_counter()
     solver_name = active_solver_name()
 
@@ -370,6 +419,8 @@ def run_portfolio_backtest(
         ]
         strategies = {name: default_stacked_builder(col) for name, col in default_specs}
 
+    clean_dates, postlock_dates = classify_prelock_slates(joined_df)
+    clean_set = set(clean_dates)
     matched_dates = sorted(
         joined_df.loc[joined_df["salary_matched"].fillna(False).astype(bool), "date"]
         .astype(str)
@@ -386,7 +437,12 @@ def run_portfolio_backtest(
         tasks = [
             (
                 slate_date,
-                prepare_backtest_slate_pool(joined_df, slate_date, proj_col="proj_calibrated_config"),
+                prepare_backtest_slate_pool(
+                    joined_df,
+                    slate_date,
+                    proj_col="proj_calibrated_config",
+                    non_oracle_starters=non_oracle_starters,
+                ),
                 default_specs,
                 num_lineups,
             )
@@ -396,11 +452,19 @@ def run_portfolio_backtest(
         with ProcessPoolExecutor(max_workers=workers) as ex:
             for c_row, s_rows in ex.map(_evaluate_single_slate_default, tasks):
                 if c_row is not None:
+                    c_row["slate_timing"] = "clean_prelock" if str(c_row["date"]) in clean_set else "postlock"
                     ceiling_rows.append(c_row)
+                for sr in s_rows:
+                    sr["slate_timing"] = "clean_prelock" if str(sr["date"]) in clean_set else "postlock"
                 per_slate_rows.extend(s_rows)
     else:
         for slate_date in matched_dates:
-            base_pool = prepare_backtest_slate_pool(joined_df, slate_date, proj_col="proj_calibrated_config")
+            base_pool = prepare_backtest_slate_pool(
+                joined_df,
+                slate_date,
+                proj_col="proj_calibrated_config",
+                non_oracle_starters=non_oracle_starters,
+            )
             if len(base_pool) < TOTAL_PLAYERS:
                 continue
 
@@ -408,9 +472,11 @@ def run_portfolio_backtest(
             if perfect is None:
                 continue
 
+            timing_lbl = "clean_prelock" if slate_date in clean_set else "postlock"
             ceiling_rows.append(
                 {
                     "date": slate_date,
+                    "slate_timing": timing_lbl,
                     "pool_players": len(base_pool),
                     "pool_pitchers": int((base_pool["player_type"] == "pitcher").sum()),
                     "pool_teams": int(base_pool["team_code"].nunique()),
@@ -434,6 +500,7 @@ def run_portfolio_backtest(
                 per_slate_rows.append(
                     {
                         "date": slate_date,
+                        "slate_timing": timing_lbl,
                         "strategy": strat_name,
                         "lineups": len(scored),
                         "violations": len(violations),
@@ -454,27 +521,35 @@ def run_portfolio_backtest(
 
     summary_rows: List[Dict[str, object]] = []
     if not per_slate_df.empty:
-        for strat_name, grp in per_slate_df.groupby("strategy", sort=False):
-            summary_rows.append(
-                {
-                    "strategy": strat_name,
-                    "slates": len(grp),
-                    "total_lineups": int(grp["lineups"].sum()),
-                    "total_violations": int(grp["violations"].sum()),
-                    "stacks_dropped": int(grp["stacks_dropped"].sum()),
-                    "avg_mean_actual": round(float(grp["mean_actual"].mean()), 2),
-                    "avg_p90_actual": round(float(grp["p90_actual"].mean()), 2),
-                    "avg_best_actual": round(float(grp["best_actual"].mean()), 2),
-                    "avg_ceiling": round(float(grp["perfect_ceiling"].mean()), 2),
-                    "avg_best_pct_ceiling": round(float(grp["best_pct_ceiling"].mean()) * 100.0, 2),
-                    "avg_mean_pct_ceiling": round(float(grp["mean_pct_ceiling"].mean()) * 100.0, 2),
-                    "total_solve_s": round(float(grp["solve_seconds"].sum()), 2),
-                    "ms_per_lineup": round(
-                        1000.0 * float(grp["solve_seconds"].sum()) / max(1, int(grp["lineups"].sum())),
-                        1,
-                    ),
-                }
-            )
+        subsets_iter: List[Tuple[str, pd.DataFrame]] = [("all", per_slate_df)]
+        if "slate_timing" in per_slate_df.columns:
+            for lbl in ("clean_prelock", "postlock"):
+                sub = per_slate_df[per_slate_df["slate_timing"] == lbl]
+                if not sub.empty:
+                    subsets_iter.append((lbl, sub))
+        for subset_lbl, sub_df in subsets_iter:
+            for strat_name, grp in sub_df.groupby("strategy", sort=False):
+                summary_rows.append(
+                    {
+                        "subset": subset_lbl,
+                        "strategy": strat_name,
+                        "slates": len(grp),
+                        "total_lineups": int(grp["lineups"].sum()),
+                        "total_violations": int(grp["violations"].sum()),
+                        "stacks_dropped": int(grp["stacks_dropped"].sum()),
+                        "avg_mean_actual": round(float(grp["mean_actual"].mean()), 2),
+                        "avg_p90_actual": round(float(grp["p90_actual"].mean()), 2),
+                        "avg_best_actual": round(float(grp["best_actual"].mean()), 2),
+                        "avg_ceiling": round(float(grp["perfect_ceiling"].mean()), 2),
+                        "avg_best_pct_ceiling": round(float(grp["best_pct_ceiling"].mean()) * 100.0, 2),
+                        "avg_mean_pct_ceiling": round(float(grp["mean_pct_ceiling"].mean()) * 100.0, 2),
+                        "total_solve_s": round(float(grp["solve_seconds"].sum()), 2),
+                        "ms_per_lineup": round(
+                            1000.0 * float(grp["solve_seconds"].sum()) / max(1, int(grp["lineups"].sum())),
+                            1,
+                        ),
+                    }
+                )
     summary_df = pd.DataFrame(summary_rows)
     return PortfolioBacktestReport(
         per_slate=per_slate_df,
@@ -489,6 +564,7 @@ __all__ = [
     "PerfectLineupResult",
     "PortfolioBacktestReport",
     "StrategyBuilder",
+    "classify_prelock_slates",
     "default_stacked_builder",
     "prepare_backtest_slate_pool",
     "run_portfolio_backtest",

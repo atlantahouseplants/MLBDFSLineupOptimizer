@@ -303,23 +303,25 @@ def ingest_fd_contest_export(
     if slates_with_actuals >= int(min_slates_for_refit):
         refit_triggered = True
         frame = fom.load_training_frame(db_path)
+        current = load_ownership_params(params_out)
+        eff_gamma = float(current.slate_gamma)
         with_act = frame[pd.to_numeric(frame["actual_own"], errors="coerce").notna()]
         hitters = with_act[with_act["player_type"] != "pitcher"]
         pitchers = with_act[with_act["player_type"] == "pitcher"]
-        h_w = fom.fit_pool_weights(hitters, list(DEFAULT_HITTER_WEIGHTS.keys()), ridge=1.0)
-        p_w = fom.fit_pool_weights(pitchers, list(DEFAULT_PITCHER_WEIGHTS.keys()), ridge=1.0)
+        h_w = fom.fit_pool_weights(hitters, list(DEFAULT_HITTER_WEIGHTS.keys()), ridge=1.0, slate_gamma=eff_gamma)
+        p_w = fom.fit_pool_weights(pitchers, list(DEFAULT_PITCHER_WEIGHTS.keys()), ridge=1.0, slate_gamma=eff_gamma)
         if h_w is not None and p_w is not None:
             fitted = StructuralOwnershipParams(
                 hitter_weights=h_w,
                 pitcher_weights=p_w,
                 hitter_temperature=1.0,
                 pitcher_temperature=1.0,
+                slate_gamma=eff_gamma,
                 fitted_at=datetime.now().isoformat(timespec="seconds"),
                 slates_used=slates_with_actuals,
             )
-            current = load_ownership_params(params_out)
-            mae_before = fom.evaluate_params(frame, current)
-            mae_after = fom.evaluate_params(frame, fitted)
+            # Gate strictly on leave-one-slate-out CV MAE (never in-sample MAE!)
+            mae_before, mae_after = fom.evaluate_loso_cv(frame, current, ridge=1.0, slate_gamma=eff_gamma)
             if np.isfinite(mae_after) and np.isfinite(mae_before) and (mae_after < mae_before):
                 save_ownership_params(fitted, params_out)
                 refit_written = True
