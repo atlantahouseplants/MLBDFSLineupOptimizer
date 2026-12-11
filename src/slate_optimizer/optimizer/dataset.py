@@ -315,7 +315,7 @@ def build_optimizer_dataset(
     ).any():
         merged["bpp_team_runs"] = team_run_expectation(merged)
 
-    start_utc_ts = _derive_game_start_times(merged)
+    start_utc_ts = pd.to_datetime(_derive_game_start_times(merged), errors="coerce", utc=True)
     merged["game_start_time"] = start_utc_ts
     merged["game_start_utc"] = start_utc_ts
     if "game_start_minutes" not in merged.columns or merged["game_start_minutes"].isna().all():
