@@ -95,6 +95,7 @@ export const api = {
       scratch_player_ids?: string[];
       reopt_ev_threshold?: number | null;
       apply_export?: boolean;
+      fetch_live_lineups?: boolean;
     }
   ) =>
     reqJson<LateSwapResponse>(`/api/slate/${encodeURIComponent(date)}/late-swap-preview`, {

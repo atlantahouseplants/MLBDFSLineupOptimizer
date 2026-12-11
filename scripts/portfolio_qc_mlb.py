@@ -85,40 +85,79 @@ def _strip_player_id(token: str) -> str:
     return txt
 
 
-def _parse_qc_now(now_str: Optional[str]) -> Tuple[Optional[datetime], Optional[float]]:
+def _parse_qc_now(
+    now_str: Optional[str],
+    *,
+    reference_et_date: Optional[datetime] = None,
+) -> Tuple[Optional[datetime], Optional[float]]:
     if not now_str or not str(now_str).strip():
         return None, None
     txt = str(now_str).strip()
     if ":" in txt and "T" not in txt and "-" not in txt and len(txt) <= 5:
         hh, mm = txt.split(":", 1)
-        return None, float(int(hh) * 60 + int(mm))
+        h_i, m_i = int(hh), int(mm)
+        et_min = float(h_i * 60 + m_i)
+        if reference_et_date is not None:
+            dt_et = datetime(
+                reference_et_date.year,
+                reference_et_date.month,
+                reference_et_date.day,
+                h_i,
+                m_i,
+                tzinfo=ZoneInfo("America/New_York"),
+            )
+            return dt_et.astimezone(timezone.utc), et_min
+        return None, et_min
     dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=ZoneInfo("America/New_York"))
-    dt_utc = dt.astimezone(timezone.utc)
-    dt_et = dt_utc.astimezone(ZoneInfo("America/New_York"))
-    return dt_utc, float(dt_et.hour * 60 + dt_et.minute)
+    # Strict UTC-only cutoff for ISO-8601 timestamps (never wrap around midnight ET!)
+    return dt.astimezone(timezone.utc), None
+
+
+def _parse_rec_utc(rec: Dict) -> Optional[datetime]:
+    for col in ("game_start_utc", "game_start_time"):
+        raw = str(rec.get(col, "") or "").strip()
+        if not raw or raw.lower() in ("nan", "none", "nat"):
+            continue
+        if "T" not in raw and "Z" not in raw and "+" not in raw and "-" not in raw:
+            continue
+        try:
+            g_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if g_dt.tzinfo is None:
+                g_dt = g_dt.replace(tzinfo=timezone.utc)
+            return g_dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _infer_slate_et_date(pdf: pd.DataFrame) -> Optional[datetime]:
+    for col in ("game_start_utc", "game_start_time"):
+        if col not in pdf.columns:
+            continue
+        parsed = pd.to_datetime(pdf[col], errors="coerce", utc=True).dropna()
+        if not parsed.empty:
+            earliest_et = parsed.min().tz_convert(ZoneInfo("America/New_York"))
+            return earliest_et.to_pydatetime()
+    return None
 
 
 def _is_qc_rec_locked(rec: Dict, now_utc: Optional[datetime], now_et_min: Optional[float]) -> bool:
     if now_utc is None and now_et_min is None:
         return False
-    raw_utc = str(rec.get("game_start_utc", "") or "").strip()
-    if now_utc is not None and raw_utc:
-        try:
-            g_dt = datetime.fromisoformat(raw_utc.replace("Z", "+00:00"))
-            if g_dt.tzinfo is None:
-                g_dt = g_dt.replace(tzinfo=timezone.utc)
-            return g_dt.astimezone(timezone.utc) <= now_utc
-        except ValueError:
-            pass
-    raw_min = rec.get("game_start_minutes")
-    if now_et_min is not None and raw_min is not None and not pd.isna(raw_min):
-        try:
-            return float(raw_min) <= now_et_min
-        except (TypeError, ValueError):
-            pass
-    return False
+    g_dt = _parse_rec_utc(rec)
+    if now_utc is not None and g_dt is not None:
+        return g_dt <= now_utc
+    if now_et_min is not None:
+        raw_min = rec.get("game_start_minutes")
+        if raw_min is not None and not pd.isna(raw_min):
+            try:
+                return float(raw_min) <= now_et_min
+            except (TypeError, ValueError):
+                pass
+    # Fail-closed when --now is set and player lacks a parseable start timestamp!
+    return True
 
 
 def validate_portfolio_csv(
@@ -218,7 +257,7 @@ def validate_portfolio_csv(
         pdf, _ = apply_weather_flags_to_dataset(pdf, wflags)
 
     pmap: Dict[str, Dict] = pdf.drop_duplicates("fd_player_id").set_index("fd_player_id").to_dict("index")
-    now_utc, now_et_min = _parse_qc_now(now_str)
+    now_utc, now_et_min = _parse_qc_now(now_str, reference_et_date=_infer_slate_et_date(pdf))
 
     # Walk rows checking blank-row gaps before final entry row
     seen_blank_before_entry = False

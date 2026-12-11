@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -15,6 +15,7 @@ import pandas as pd
 
 from .config import REPO_ROOT, UIConfig
 from .data_loader import (
+    TOP_HIT_PAYOUT_MULT,
     PoolSimAlignmentError,
     SlateBundle,
     _SLOT_COLS,
@@ -31,13 +32,19 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 from mlb_swap_scratches import swap_scratches_on_card
 from portfolio_qc_mlb import validate_portfolio_csv
+from slate_optimizer.ingestion.mlb_lineups_api import (
+    apply_three_state_starter_gate,
+    fetch_mlb_slate_lineup_states,
+)
 from slate_optimizer.optimizer.export import (
     FANDUEL_UPLOAD_COLUMNS,
     _lineup_to_row,
     deal_sleeve_lineups_stride,
     extract_template_player_pool,
+    sync_grading_manifest_atomic,
     write_fanduel_template_positional,
 )
+from slate_optimizer.optimizer.slate_profiles import classify_slate_size, count_slate_games
 from slate_optimizer.optimizer.solver import LineupResult
 from slate_optimizer.simulation.joint_selector import (
     DEFAULT_SLEEVE_B_MULT,
@@ -178,20 +185,67 @@ def run_interactive_rebalance(
     if sleeve_df.empty:
         raise ValueError(f"Sleeve '{sleeve}' has 0 entries in grading portfolio.")
 
-    n_lineups = len(sleeve_df)
+    # Cap unique lineups consistently with SlateSizeProfile.max_mme_uniques
+    n_games = count_slate_games(bundle.players_df) if not bundle.players_df.empty else 0
+    if n_games <= 0:
+        n_games = int(bundle.summary.get("n_games", 0) or 0)
+    profile = classify_slate_size(max(2, n_games))
+    n_cand = len(bundle.pool_df)
+    total_sleeve_entries = len(sleeve_df)
+    if sleeve in ("nickel_150", "quarter_150"):
+        n_lineups = min(total_sleeve_entries, profile.max_mme_uniques, n_cand)
+    else:
+        n_lineups = min(total_sleeve_entries, n_cand)
+    if "contest_id" in sleeve_df.columns and not sleeve_df["contest_id"].isna().all():
+        max_single_contest = int(sleeve_df["contest_id"].astype(str).value_counts().max())
+        if max_single_contest > n_lineups and total_sleeve_entries <= max_single_contest:
+            n_lineups = min(n_cand, min(total_sleeve_entries, profile.max_mme_uniques))
+        else:
+            n_lineups = min(n_cand, max(n_lineups, min(max_single_contest, profile.max_mme_uniques)))
+    n_lineups = max(1, int(n_lineups))
+
     avg_fee = float(pd.to_numeric(sleeve_df["entry_fee"], errors="coerce").fillna(0.25).mean())
     if avg_fee <= 0:
         avg_fee = 0.25
 
-    # Convert UI percentages (0-100) to fractions (0.0-1.0)
-    s_min = {str(k): max(0.0, min(1.0, float(v) / 100.0)) for k, v in (stance_min_pct or {}).items() if float(v) > 0.0}
-    s_max = {str(k): max(0.0, min(1.0, float(v) / 100.0)) for k, v in (stance_max_pct or {}).items() if float(v) < 100.0}
+    # Seed disk stances_YYYY-MM-DD.csv min/max/ban defaults from players_df, then overlay explicit UI edits
+    s_min: Dict[str, float] = {}
+    s_max: Dict[str, float] = {}
+    if not bundle.players_df.empty and "fd_player_id" in bundle.players_df.columns:
+        for rec in bundle.players_df.to_dict("records"):
+            pid_d = _safe_str(rec.get("fd_player_id"))
+            if not pid_d:
+                continue
+            d_min = _safe_float(rec.get("stance_min_exposure"), 0.0)
+            d_max = _safe_float(rec.get("stance_max_exposure"), 1.0)
+            d_ban = bool(rec.get("stance_banned", False)) if pd.notna(rec.get("stance_banned", False)) else False
+            if d_min > 0.0:
+                s_min[pid_d] = max(0.0, min(1.0, d_min))
+            if d_ban:
+                s_max[pid_d] = 0.0
+            elif d_max < 1.0 - 1e-9:
+                s_max[pid_d] = max(0.0, min(1.0, d_max))
+
+    for k, v in (stance_min_pct or {}).items():
+        pid_k = str(k)
+        frac = max(0.0, min(1.0, float(v) / 100.0))
+        if frac > 0.0:
+            s_min[pid_k] = frac
+        else:
+            s_min.pop(pid_k, None)
+    for k, v in (stance_max_pct or {}).items():
+        pid_k = str(k)
+        frac = max(0.0, min(1.0, float(v) / 100.0))
+        if frac < 1.0 - 1e-9:
+            s_max[pid_k] = frac
+        else:
+            s_max.pop(pid_k, None)
 
     pm = bundle.payout_matrices[sleeve]
     oos_col = f"oos_ev_{sleeve}" if f"oos_ev_{sleeve}" in bundle.pool_df.columns else "oos_ev_quarter_150"
     oos_vec = pd.to_numeric(bundle.pool_df[oos_col], errors="coerce").fillna(1.0).to_numpy(dtype=np.float64)
 
-    # Before metrics on current sleeve entries
+    # Before metrics on current sleeve entries (unified >= TOP_HIT_PAYOUT_MULT definition)
     key_to_ci = dict(zip(bundle.pool_df["lineup_key"].astype(str), bundle.pool_df["cand_idx"].astype(int)))
     before_cis: List[int] = []
     for _, r in sleeve_df.iterrows():
@@ -199,7 +253,7 @@ def run_interactive_rebalance(
         if lk in key_to_ci:
             before_cis.append(key_to_ci[lk])
 
-    buyin = n_lineups * avg_fee
+    buyin = max(1, len(before_cis) if before_cis else total_sleeve_entries) * avg_fee
     if before_cis:
         w_before = pm[:, before_cis].astype(np.float64).sum(axis=1) * avg_fee
         net_b = w_before - buyin
@@ -208,7 +262,7 @@ def run_interactive_rebalance(
             "ensemble_ev": round(float(w_before.mean() / max(1e-9, buyin)), 4),
             "oos_ev": round(float(np.mean(oos_vec[before_cis])), 4),
             "profit_pct": round(float(np.mean(w_before > buyin)) * 100.0, 2),
-            "top1_pct": round(float(np.mean(pm[:, before_cis].max(axis=1) >= 10.0)) * 100.0, 2),
+            "top1_pct": round(float(np.mean(pm[:, before_cis].max(axis=1) >= TOP_HIT_PAYOUT_MULT)) * 100.0, 2),
             "cvar10_dollars": round(float(net_b[net_b <= q10_b].mean()) if np.any(net_b <= q10_b) else q10_b, 2),
             "n_selected": len(before_cis),
         }
@@ -381,7 +435,7 @@ def run_stress_test(
             "ev_mult": round(ev_mult, 4),
             "roi_pct": round((ev_mult - 1.0) * 100.0, 2),
             "profit_pct": round(float(np.mean(w_vec > buyin)) * 100.0, 2),
-            "top1_pct": round(float(np.mean(mat_sub.max(axis=1) >= 10.0)) * 100.0, 2),
+            "top1_pct": round(float(np.mean(mat_sub.max(axis=1) >= TOP_HIT_PAYOUT_MULT)) * 100.0, 2),
             "cvar10_dollars": round(cvar10, 2),
         }
 
@@ -522,6 +576,10 @@ def export_validated_fanduel_csv(
             "total_entries": total,
         }
 
+    # Atomically sync canonical grading manifest (archiving .prev.csv backup) on validated export
+    grading_path = cfg.output_dir / f"fd_portfolio_for_grading_{bundle.slate_date}.csv"
+    synced_grading_path, prev_grading_path = sync_grading_manifest_atomic(grading_path, active_grading_df)
+
     return {
         "exported": True,
         "qc_passed": True,
@@ -532,6 +590,9 @@ def export_validated_fanduel_csv(
         "total_entries": total,
         "hard_violations": [],
         "warnings": qc.warnings,
+        "grading_synced": True,
+        "grading_csv": str(synced_grading_path),
+        "grading_backup_csv": str(prev_grading_path) if prev_grading_path is not None else None,
     }
 
 
@@ -544,11 +605,32 @@ def preview_or_apply_late_swap(
     scratch_player_ids: Optional[Sequence[str]] = None,
     reopt_ev_threshold: Optional[float] = None,
     apply_export: bool = False,
+    fetch_live_lineups: bool = False,
 ) -> Dict[str, object]:
-    """Run Phase 4 surgical late-swapper in preview mode (temp file) or apply strictly to `exports/`."""
+    """Run Phase 4 surgical late-swapper in preview mode (temp file) or apply to `exports/` + grading sync."""
     pdf = bundle.players_df.copy()
     if pdf.empty:
         raise ValueError(f"players_{bundle.slate_date}.csv is empty; cannot run late-swap.")
+
+    live_lineups_refreshed = False
+    live_lineups_error: Optional[str] = None
+    if fetch_live_lineups:
+        try:
+            allowed_pks: Optional[List[int]] = None
+            if "game_pk" in pdf.columns:
+                pks = pd.to_numeric(pdf["game_pk"], errors="coerce").dropna()
+                pks = pks[pks > 0]
+                if not pks.empty:
+                    allowed_pks = sorted({int(x) for x in pks.tolist()})
+            states = fetch_mlb_slate_lineup_states(
+                game_date=date.fromisoformat(bundle.slate_date),
+                allowed_game_pks=allowed_pks,
+            )
+            if states:
+                pdf, _ = apply_three_state_starter_gate(pdf, states)
+                live_lineups_refreshed = True
+        except Exception as exc:
+            live_lineups_error = str(exc)
 
     # Optional UI-simulated scratch injection for pre-lock / live drill testing
     scratched_names: List[str] = []
@@ -595,12 +677,16 @@ def preview_or_apply_late_swap(
         else:
             dst_card = tmp / f"preview_swapped_{bundle.slate_date}.csv"
 
+        grading_path = cfg.output_dir / f"fd_portfolio_for_grading_{bundle.slate_date}.csv"
         summary = swap_scratches_on_card(
             source_csv=src_card,
             output_csv=dst_card,
             players_df=pdf,
             now_str=now_str,
             reopt_ev_threshold=reopt_ev_threshold,
+            commit_grading=bool(apply_export),
+            grading_csv=grading_path if apply_export else None,
+            dry_run=not bool(apply_export),
         )
 
         if apply_export and not summary.qc_passed:
@@ -615,6 +701,8 @@ def preview_or_apply_late_swap(
             "filename": dst_card.name if (apply_export and summary.qc_passed) else None,
             "now_str": summary.now_str,
             "scratched_injected": scratched_names,
+            "live_lineups_refreshed": live_lineups_refreshed,
+            "live_lineups_error": live_lineups_error,
             "entries_total": summary.entries_total,
             "entries_swapped": summary.entries_swapped,
             "entries_unchanged": summary.entries_unchanged,
@@ -625,4 +713,7 @@ def preview_or_apply_late_swap(
             "unresolved_entries": summary.unresolved_entries[:10],
             "qc_passed": summary.qc_passed,
             "qc_violations": summary.qc_violations[:10],
+            "grading_synced": summary.grading_synced,
+            "grading_csv": summary.grading_csv,
+            "grading_backup_csv": summary.grading_backup_csv,
         }

@@ -18,6 +18,7 @@ const PRESETS = [
 
 export function CopilotPanel({ slateDate, sleeve }: Props) {
   const [query, setQuery] = useState("");
+  const [useLlm, setUseLlm] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CopilotResponse | null>(null);
@@ -28,7 +29,7 @@ export function CopilotPanel({ slateDate, sleeve }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.copilot(slateDate, trimmed, sleeve, false);
+      const res = await api.copilot(slateDate, trimmed, sleeve, useLlm);
       setResult(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -46,10 +47,21 @@ export function CopilotPanel({ slateDate, sleeve }: Props) {
             Deterministic Portfolio Copilot
           </h2>
         </div>
-        <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-[#17202e] text-[#22c55e] border border-[#233044]">
-          <ShieldCheck className="w-3 h-3" />
-          {result ? result.model : "deterministic-v1 ($0)"}
-        </span>
+        <div className="flex items-center gap-3">
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#b9c7d8] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={useLlm}
+              onChange={(e) => setUseLlm(e.target.checked)}
+              className="accent-[#38bdf8]"
+            />
+            <span>Gemini Synthesis</span>
+          </label>
+          <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-[#17202e] text-[#22c55e] border border-[#233044]">
+            <ShieldCheck className="w-3 h-3" />
+            {result ? result.model : useLlm ? "gemini-3.1-flash-lite (opt-in)" : "deterministic-v1 ($0)"}
+          </span>
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-1.5 mb-3">

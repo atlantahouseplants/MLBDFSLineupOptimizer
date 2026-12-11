@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Ban, Layers, Search, ShieldAlert, Users } from "lucide-react";
 import type { PlayerExposureRow, SlateViewPayload } from "../types";
 import { CopilotPanel } from "./CopilotPanel";
@@ -9,12 +9,36 @@ interface Props {
   onSlateUpdated: (next: SlateViewPayload) => void;
 }
 
+function seedStanceDefaults(data: SlateViewPayload): {
+  minMap: Record<string, number>;
+  maxMap: Record<string, number>;
+} {
+  const minMap: Record<string, number> = {};
+  const maxMap: Record<string, number> = {};
+  for (const row of [...data.pitchers, ...data.batters]) {
+    if (row.stance_min > 0) {
+      minMap[row.fd_player_id] = row.stance_min;
+    }
+    if (row.stance_max < 100) {
+      maxMap[row.fd_player_id] = row.stance_max;
+    }
+  }
+  return { minMap, maxMap };
+}
+
 export function CommandCenter({ data, onSlateUpdated }: Props) {
-  const [stanceMin, setStanceMin] = useState<Record<string, number>>({});
-  const [stanceMax, setStanceMax] = useState<Record<string, number>>({});
+  const initialStances = useMemo(() => seedStanceDefaults(data), [data.slate_date]);
+  const [stanceMin, setStanceMin] = useState<Record<string, number>>(initialStances.minMap);
+  const [stanceMax, setStanceMax] = useState<Record<string, number>>(initialStances.maxMap);
   const [playerQuery, setPlayerQuery] = useState("");
   const [lineupQuery, setLineupQuery] = useState("");
   const [selectedLineupIdx, setSelectedLineupIdx] = useState<number>(0);
+
+  useEffect(() => {
+    const seeded = seedStanceDefaults(data);
+    setStanceMin(seeded.minMap);
+    setStanceMax(seeded.maxMap);
+  }, [data.slate_date]);
 
   const filteredPitchers = useMemo(() => {
     const q = playerQuery.trim().toLowerCase();
@@ -55,9 +79,7 @@ export function CommandCenter({ data, onSlateUpdated }: Props) {
   function toggleBan(pid: string) {
     setStanceMax((prev) => {
       if (prev[pid] === 0) {
-        const next = { ...prev };
-        delete next[pid];
-        return next;
+        return { ...prev, [pid]: 100 };
       }
       return { ...prev, [pid]: 0 };
     });

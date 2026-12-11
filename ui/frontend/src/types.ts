@@ -161,6 +161,9 @@ export interface ExportResponse {
   total_entries: number;
   hard_violations: string[];
   warnings: string[];
+  grading_synced?: boolean;
+  grading_csv?: string | null;
+  grading_backup_csv?: string | null;
 }
 
 export interface LateSwapResponse {
@@ -169,6 +172,8 @@ export interface LateSwapResponse {
   filename: string | null;
   now_str: string;
   scratched_injected: string[];
+  live_lineups_refreshed?: boolean;
+  live_lineups_error?: string | null;
   entries_total: number;
   entries_swapped: number;
   entries_unchanged: number;
@@ -179,6 +184,9 @@ export interface LateSwapResponse {
   unresolved_entries: string[];
   qc_passed: boolean;
   qc_violations: string[];
+  grading_synced?: boolean;
+  grading_csv?: string | null;
+  grading_backup_csv?: string | null;
 }
 
 export interface CopilotResponse {

@@ -16,7 +16,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from slate_optimizer.analysis.outcomes import fanduel_hitter_points, fanduel_pitcher_points
-from slate_optimizer.ingestion.text_utils import canonicalize_string
+from slate_optimizer.ingestion.text_utils import canonicalize_string, normalize_mlb_team
 
 MLB_SCHEDULE_URL = "https://statsapi.mlb.com/api/v1/schedule"
 
@@ -32,19 +32,48 @@ def extract_slate_game_pks(bundle: SlateBundle) -> Set[int]:
     return pks
 
 
+def extract_slate_matchups(bundle: SlateBundle) -> Set[frozenset[str]]:
+    """Return normalized unordered ``{away, home}`` matchup pairs for fallback matching."""
+    pairs: Set[frozenset[str]] = set()
+    if bundle.players_df.empty:
+        return pairs
+    for _, r in bundle.players_df.iterrows():
+        tm = normalize_mlb_team(_safe_str(r.get("team_code")) or _safe_str(r.get("team")))
+        opp = normalize_mlb_team(_safe_str(r.get("opponent_code")) or _safe_str(r.get("opponent")))
+        if tm and opp and tm != opp:
+            pairs.add(frozenset((tm, opp)))
+    return pairs
+
+
 def filter_schedule_to_slate_game_pks(
     schedule_payload: Mapping[str, Any],
     allowed_game_pks: Set[int],
+    *,
+    allowed_matchups: Optional[Set[frozenset[str]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Filter raw MLB Stats API schedule strictly to `allowed_game_pks` (NEVER leak early/off-slate games)."""
+    """Filter raw MLB Stats API schedule strictly to slate games.
+
+    Uses ``allowed_game_pks`` whenever present; falls back to normalized
+    ``(away_team, home_team)`` matchup pairs ONLY when ``allowed_game_pks`` is empty
+    so BPP/dry-run slates never return 0 games while still never leaking off-slate games.
+    """
     out: List[Dict[str, Any]] = []
-    if not allowed_game_pks:
+    if not allowed_game_pks and not allowed_matchups:
         return out
     for date_entry in schedule_payload.get("dates") or []:
         for game in date_entry.get("games") or []:
             gpk = _safe_int(game.get("gamePk"), 0)
-            if gpk in allowed_game_pks:
-                out.append(dict(game))
+            if allowed_game_pks:
+                if gpk in allowed_game_pks:
+                    out.append(dict(game))
+            elif allowed_matchups:
+                teams_obj = game.get("teams") or {}
+                away_t = teams_obj.get("away", {}).get("team") or {}
+                home_t = teams_obj.get("home", {}).get("team") or {}
+                away_code = normalize_mlb_team(away_t.get("abbreviation") or away_t.get("name") or "")
+                home_code = normalize_mlb_team(home_t.get("abbreviation") or home_t.get("name") or "")
+                if away_code and home_code and frozenset((away_code, home_code)) in allowed_matchups:
+                    out.append(dict(game))
     return out
 
 
@@ -75,8 +104,16 @@ def _parse_live_games_and_stats(
         teams_obj = g.get("teams") or {}
         away_obj = teams_obj.get("away") or {}
         home_obj = teams_obj.get("home") or {}
-        away_abbr = _safe_str((away_obj.get("team") or {}).get("abbreviation"), "AWY").upper()
-        home_abbr = _safe_str((home_obj.get("team") or {}).get("abbreviation"), "HME").upper()
+        away_abbr = normalize_mlb_team(
+            (away_obj.get("team") or {}).get("abbreviation")
+            or (away_obj.get("team") or {}).get("name")
+            or "AWY"
+        )
+        home_abbr = normalize_mlb_team(
+            (home_obj.get("team") or {}).get("abbreviation")
+            or (home_obj.get("team") or {}).get("name")
+            or "HME"
+        )
         away_runs = _safe_int(away_obj.get("score"), 0)
         home_runs = _safe_int(home_obj.get("score"), 0)
 
@@ -180,6 +217,7 @@ def build_sweat_room_payload(
 ) -> Dict[str, object]:
     """Build Mode 2 Live Sweat Room JSON with strict gamePk filtering, Replay Scrubber, and $ Leverage Radar."""
     allowed_pks = extract_slate_game_pks(bundle)
+    allowed_matchups = extract_slate_matchups(bundle)
     view_df = (
         active_grading_df[active_grading_df["sleeve"].astype(str) == sleeve].copy()
         if (sleeve and "sleeve" in active_grading_df.columns and (active_grading_df["sleeve"].astype(str) == sleeve).any())
@@ -203,7 +241,11 @@ def build_sweat_room_payload(
         try:
             fetcher = schedule_fetcher or _fetch_live_mlb_schedule
             raw_sched = fetcher(bundle.slate_date)
-            filtered_games = filter_schedule_to_slate_game_pks(raw_sched, allowed_pks)
+            filtered_games = filter_schedule_to_slate_game_pks(
+                raw_sched,
+                allowed_pks,
+                allowed_matchups=allowed_matchups,
+            )
             games_board, live_by_id, live_by_name = _parse_live_games_and_stats(filtered_games)
             data_source = "mlb_stats_api_live"
         except Exception as exc:
@@ -219,8 +261,8 @@ def build_sweat_room_payload(
         seen_matchups: Set[tuple[int, str]] = set()
         for _, r in bundle.players_df.iterrows():
             gpk = _safe_int(r.get("game_pk"), 0)
-            tm = _safe_str(r.get("team_code")).upper()
-            opp = _safe_str(r.get("opponent_code")).upper()
+            tm = normalize_mlb_team(_safe_str(r.get("team_code")) or _safe_str(r.get("team")))
+            opp = normalize_mlb_team(_safe_str(r.get("opponent_code")) or _safe_str(r.get("opponent")))
             if not tm or not opp:
                 continue
             pair_key = (gpk, "@".join(sorted([tm, opp])))

@@ -101,8 +101,11 @@ def count_slate_games(players_df: pd.DataFrame) -> int:
         df = df[~df["weather_excluded"].fillna(False).astype(bool)]
     if df.empty:
         return 0
-    if "game_pk" in df.columns and df["game_pk"].notna().any():
-        return int(df["game_pk"].dropna().nunique())
+    if "game_pk" in df.columns:
+        pks = pd.to_numeric(df["game_pk"], errors="coerce").dropna()
+        pks = pks[pks > 0]
+        if not pks.empty:
+            return int(pks.nunique())
     teams = df.get("team_code", pd.Series("", index=df.index)).fillna("").astype(str).str.upper()
     opps = df.get("opponent_code", pd.Series("", index=df.index)).fillna("").astype(str).str.upper()
     pairs = {tuple(sorted((t, o))) for t, o in zip(teams, opps) if t and o}

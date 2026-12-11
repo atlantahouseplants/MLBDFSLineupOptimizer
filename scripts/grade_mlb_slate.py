@@ -35,8 +35,11 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from slate_optimizer.analysis.outcomes import load_or_fetch_actuals
 from slate_optimizer.data.storage import SlateDatabase
-from slate_optimizer.ingestion.mlb_lineups_api import _normalize_team
-from slate_optimizer.ingestion.text_utils import canonicalize_series, canonicalize_string
+from slate_optimizer.ingestion.text_utils import (
+    canonicalize_series,
+    canonicalize_string,
+    normalize_mlb_team,
+)
 from slate_optimizer.optimizer.solver import SALARY_CAP, generate_lineups
 
 _PENDING_STATUSES = frozenset({"POSTPONED", "SUSPENDED", "PPD", "CANCELLED", "CANCELED", "PPD_PENDING", "SUSPENDED_PENDING"})
@@ -294,22 +297,42 @@ def grade_mlb_slate(
         refresh=refresh,
     )
 
-    # Identify any PPD / SUSPENDED games explicitly so they are NEVER logged as permanent 0.0 actuals!
+    # Identify any PPD / SUSPENDED games explicitly keyed by game_pk first (doubleheader-safe!)
+    # so they are NEVER logged as permanent 0.0 actuals and Game 1 PPD never clobbers Game 2.
+    def _parse_pos_int(val: object) -> Optional[int]:
+        if val is None:
+            return None
+        try:
+            if pd.isna(val):
+                return None
+            iv = int(float(val))
+            return iv if iv > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     pending_games: List[str] = []
+    pending_game_pks: set[int] = set()
     pending_teams: set[str] = set()
     if "game_status" in actuals_df.columns:
         st_upper = actuals_df["game_status"].fillna("FINAL").astype(str).str.upper().str.strip()
         is_pend = st_upper.isin(_PENDING_STATUSES)
         if is_pend.any():
-            for _, r in actuals_df.loc[is_pend].drop_duplicates(subset=["team", "opponent"] if "opponent" in actuals_df.columns else ["team"]).iterrows():
-                tm = _normalize_team(str(r.get("team", "") or "").upper().strip())
-                opp = _normalize_team(str(r.get("opponent", "") or "").upper().strip())
+            dedup_cols = ["game_pk"] if "game_pk" in actuals_df.columns and actuals_df.loc[is_pend, "game_pk"].notna().any() else (["team", "opponent"] if "opponent" in actuals_df.columns else ["team"])
+            for _, r in actuals_df.loc[is_pend].drop_duplicates(subset=dedup_cols).iterrows():
+                gpk = _parse_pos_int(r.get("game_pk"))
+                tm = normalize_mlb_team(r.get("team", ""))
+                opp = normalize_mlb_team(r.get("opponent", ""))
                 gst = str(r.get("game_status", "") or "").upper()
-                if tm:
-                    pending_teams.add(tm)
-                if opp:
-                    pending_teams.add(opp)
+                if gpk is not None:
+                    pending_game_pks.add(gpk)
+                else:
+                    if tm:
+                        pending_teams.add(tm)
+                    if opp:
+                        pending_teams.add(opp)
                 label = f"{tm}@{opp} ({gst})" if opp else f"{tm} ({gst})"
+                if gpk is not None:
+                    label = f"{label} [gamePk={gpk}]"
                 if label not in pending_games:
                     pending_games.append(label)
             # Keep only final non-pending rows for scoring & DB persistence
@@ -329,26 +352,37 @@ def grade_mlb_slate(
             live_states = fetch_mlb_slate_lineup_states(game_date=date_cls.fromisoformat(slate_date))
             for gs in live_states:
                 if gs.weather_flag == "RED_PPD" or gs.detailed_state.strip().upper() in _PENDING_STATUSES:
-                    pending_teams.add(gs.away_team)
-                    pending_teams.add(gs.home_team)
+                    if gs.game_pk > 0:
+                        pending_game_pks.add(int(gs.game_pk))
+                    else:
+                        pending_teams.add(gs.away_team)
+                        pending_teams.add(gs.home_team)
                     lbl = f"{gs.away_team}@{gs.home_team} ({gs.detailed_state.upper() or gs.weather_flag})"
+                    if gs.game_pk > 0:
+                        lbl = f"{lbl} [gamePk={gs.game_pk}]"
                     if lbl not in pending_games:
                         pending_games.append(lbl)
         except Exception:
             pass
 
-    # Build multi-key lookup from final actuals: mlb_id -> fd_player_id -> (cname, team, role) -> (cname, role) -> cname
+    # Build doubleheader-safe lookup from final actuals:
+    #   1. (game_pk, mlb_id) -> (game_pk, fd_player_id) -> (game_pk, cname, team, role)
+    #   2. Non-game_pk fallbacks ONLY when row or actuals lacks game_pk.
     pts_col = "fd_points" if "fd_points" in final_actuals.columns else "actual_fd_points"
     name_col = "full_name" if "full_name" in final_actuals.columns else "player_name"
     role_col = "role" if "role" in final_actuals.columns else "player_type"
     team_col = "team" if "team" in final_actuals.columns else "team_code"
 
+    by_gpk_mlb_id: Dict[Tuple[int, int], float] = {}
+    by_gpk_fd_id: Dict[Tuple[int, str], float] = {}
+    by_gpk_cname_tm_role: Dict[Tuple[int, str, str, str], float] = {}
     by_mlb_id: Dict[int, float] = {}
     by_fd_id: Dict[str, float] = {}
     by_cname_tm_role: Dict[Tuple[str, str, str], float] = {}
     by_cname_role: Dict[Tuple[str, str], float] = {}
     by_cname: Dict[str, float] = {}
 
+    actuals_have_gpk = False
     for rec in final_actuals.to_dict("records"):
         raw_pts = rec.get(pts_col)
         if raw_pts is None or pd.isna(raw_pts):
@@ -357,22 +391,37 @@ def grade_mlb_slate(
         role = str(rec.get(role_col, "batter") or "batter").lower().strip()
         if role not in ("pitcher", "batter"):
             role = "pitcher" if role in ("p", "sp", "rp") else "batter"
-        tm = _normalize_team(str(rec.get(team_col, "") or "").upper().strip())
+        tm = normalize_mlb_team(rec.get(team_col, ""))
         cname = canonicalize_string(str(rec.get(name_col, "") or ""))
-        if rec.get("mlb_id") is not None and not pd.isna(rec.get("mlb_id")):
-            try:
-                by_mlb_id[int(float(rec["mlb_id"]))] = pts
-            except (TypeError, ValueError):
-                pass
-        if rec.get("fd_player_id") is not None and not pd.isna(rec.get("fd_player_id")):
-            by_fd_id[str(rec["fd_player_id"]).strip()] = pts
+        gpk = _parse_pos_int(rec.get("game_pk"))
+        if gpk is not None:
+            actuals_have_gpk = True
+        mlb_id_int = _parse_pos_int(rec.get("mlb_id"))
+        fd_id_str = (
+            str(rec["fd_player_id"]).strip()
+            if (rec.get("fd_player_id") is not None and not pd.isna(rec.get("fd_player_id")))
+            else ""
+        )
+
+        if gpk is not None:
+            if mlb_id_int is not None:
+                by_gpk_mlb_id[(gpk, mlb_id_int)] = pts
+            if fd_id_str:
+                by_gpk_fd_id[(gpk, fd_id_str)] = pts
+            if cname and tm:
+                by_gpk_cname_tm_role[(gpk, cname, tm, role)] = pts
+
+        if mlb_id_int is not None:
+            by_mlb_id[mlb_id_int] = pts
+        if fd_id_str:
+            by_fd_id[fd_id_str] = pts
         if cname:
             if tm:
                 by_cname_tm_role[(cname, tm, role)] = pts
             by_cname_role[(cname, role)] = pts
             by_cname[cname] = pts
 
-    # Resolve actual points onto players_df (skipping pending PPD/SUSPENDED teams!)
+    # Resolve actual points onto players_df (strictly game_pk-scoped on doubleheaders!)
     pid_to_actual: Dict[str, float] = {}
     pid_to_meta: Dict[str, Dict] = {}
     if not players_df.empty:
@@ -381,29 +430,46 @@ def grade_mlb_slate(
         for rec in players_df.to_dict("records"):
             pid = str(rec["fd_player_id"])
             pid_to_meta[pid] = rec
-            tm = _normalize_team(str(rec.get("team_code", "") or "").upper().strip())
-            if tm in pending_teams:
+            tm = normalize_mlb_team(rec.get("team_code", "") or rec.get("team", ""))
+            row_gpk = _parse_pos_int(rec.get("game_pk"))
+
+            # Skip pending PPD/SUSPENDED rows strictly by game_pk when present (fallback to team only without game_pk)
+            if row_gpk is not None:
+                if row_gpk in pending_game_pks:
+                    resolved_pts.append(np.nan)
+                    continue
+            elif tm in pending_teams:
                 resolved_pts.append(np.nan)
                 continue
+
             role = str(rec.get("player_type", "batter") or "batter").lower().strip()
             cname = canonicalize_string(str(rec.get("full_name", "") or ""))
+            mlb_id_int = _parse_pos_int(rec.get("mlb_id"))
             val: Optional[float] = None
-            if rec.get("mlb_id") is not None and not pd.isna(rec.get("mlb_id")):
-                try:
-                    val = by_mlb_id.get(int(float(rec["mlb_id"])))
-                except (TypeError, ValueError):
-                    pass
-            if val is None and pid in by_fd_id:
-                val = by_fd_id[pid]
-            if val is None and cname:
-                for mp, k in (
-                    (by_cname_tm_role, (cname, tm, role)),
-                    (by_cname_role, (cname, role)),
-                    (by_cname, cname),
-                ):
-                    if k in mp:
-                        val = mp[k]
-                        break
+
+            if row_gpk is not None and actuals_have_gpk:
+                # Strict (game_pk, ...) resolution first so Game 1 box score never overwrites Game 2!
+                if mlb_id_int is not None:
+                    val = by_gpk_mlb_id.get((row_gpk, mlb_id_int))
+                if val is None:
+                    val = by_gpk_fd_id.get((row_gpk, pid))
+                if val is None and cname and tm:
+                    val = by_gpk_cname_tm_role.get((row_gpk, cname, tm, role))
+            else:
+                if mlb_id_int is not None:
+                    val = by_mlb_id.get(mlb_id_int)
+                if val is None and pid in by_fd_id:
+                    val = by_fd_id[pid]
+                if val is None and cname:
+                    for mp, k in (
+                        (by_cname_tm_role, (cname, tm, role)),
+                        (by_cname_role, (cname, role)),
+                        (by_cname, cname),
+                    ):
+                        if k in mp:
+                            val = mp[k]
+                            break
+
             if val is not None:
                 pid_to_actual[pid] = float(val)
                 resolved_pts.append(float(val))

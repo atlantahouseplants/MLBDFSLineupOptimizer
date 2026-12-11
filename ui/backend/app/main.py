@@ -19,6 +19,7 @@ from .data_loader import (
     compute_slate_view_payload,
     discover_slates,
     load_slate_bundle,
+    slate_files_fingerprint,
 )
 from .rebalancer import (
     export_validated_fanduel_csv,
@@ -56,6 +57,7 @@ class LateSwapRequest(BaseModel):
     scratch_player_ids: List[str] = Field(default_factory=list)
     reopt_ev_threshold: Optional[float] = None
     apply_export: bool = False
+    fetch_live_lineups: bool = False
 
 
 class CopilotRequest(BaseModel):
@@ -82,19 +84,24 @@ def create_app(cfg: Optional[UIConfig] = None) -> FastAPI:
         allow_headers=["Content-Type"],
     )
 
-    # In-memory read-only slate cache & active UI draft overrides (NEVER mutates output/)
+    # In-memory slate cache with automatic mtime-based invalidation
     bundle_cache: Dict[str, SlateBundle] = {}
+    bundle_fingerprints: Dict[str, tuple] = {}
     pending_drafts: Dict[str, pd.DataFrame] = {}  # previewed re-balance awaiting Apply
     applied_overrides: Dict[str, pd.DataFrame] = {}  # applied in-memory draft for UI + Export
     last_stress: Dict[str, Dict[str, object]] = {}
 
     def _get_bundle(slate_date: str, force_reload: bool = False) -> SlateBundle:
-        if force_reload or slate_date not in bundle_cache:
+        cur_fp = slate_files_fingerprint(slate_date, app_cfg)
+        prev_fp = bundle_fingerprints.get(slate_date)
+        mtime_changed = (prev_fp is not None) and (cur_fp != prev_fp)
+        if force_reload or mtime_changed or slate_date not in bundle_cache:
             try:
                 bundle_cache[slate_date] = load_slate_bundle(slate_date, app_cfg)
+                bundle_fingerprints[slate_date] = cur_fp
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
-            if force_reload:
+            if force_reload or mtime_changed:
                 pending_drafts.pop(slate_date, None)
                 applied_overrides.pop(slate_date, None)
         return bundle_cache[slate_date]
@@ -211,6 +218,10 @@ def create_app(cfg: Optional[UIConfig] = None) -> FastAPI:
         res = export_validated_fanduel_csv(bundle, _active_grading_df(bundle), app_cfg, tag=req.tag)
         if not res.get("qc_passed"):
             raise HTTPException(status_code=422, detail=res)
+        # Keep cached bundle synced cleanly after atomic grading-manifest update
+        if res.get("grading_synced"):
+            bundle_cache[slate_date] = load_slate_bundle(slate_date, app_cfg)
+            bundle_fingerprints[slate_date] = slate_files_fingerprint(slate_date, app_cfg)
         return res
 
     @app.post("/api/slate/{slate_date}/late-swap-preview")
@@ -225,9 +236,15 @@ def create_app(cfg: Optional[UIConfig] = None) -> FastAPI:
                 scratch_player_ids=req.scratch_player_ids,
                 reopt_ev_threshold=req.reopt_ev_threshold,
                 apply_export=req.apply_export,
+                fetch_live_lineups=req.fetch_live_lineups,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if res.get("grading_synced"):
+            bundle_cache[slate_date] = load_slate_bundle(slate_date, app_cfg)
+            bundle_fingerprints[slate_date] = slate_files_fingerprint(slate_date, app_cfg)
+            pending_drafts.pop(slate_date, None)
+            applied_overrides.pop(slate_date, None)
         return res
 
     @app.post("/api/slate/{slate_date}/copilot")

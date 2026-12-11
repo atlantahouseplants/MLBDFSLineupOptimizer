@@ -347,24 +347,32 @@ def test_rebalance_apply_revert_and_validated_export_strictly_to_exports(tmp_pat
     p1_row = next(p for p in abody["pitchers"] if p["fd_player_id"] == "P1")
     assert p1_row["port_pct"] == 0.0
 
-    # Export validated FanDuel CSV -> writes ONLY to exports/ with 0 QC violations
+    # Export validated FanDuel CSV -> writes to exports/ AND atomically syncs grading manifest (with .prev.csv backup)
     exp = client.post("/api/slate/2026-07-20/export", json={"tag": "test_ban"})
     assert exp.status_code == 200
     ebody = exp.json()
     assert ebody["qc_passed"] is True
     assert ebody["hard_violations"] == []
+    assert ebody["grading_synced"] is True
     exported_file = Path(ebody["export_path"])
     assert exported_file.exists()
     assert exported_file.parent.resolve() == cfg.exports_dir.resolve()
+    # Grading manifest synced with P1 banned and .prev.csv backup preserved
+    prev_grading = cfg.output_dir / "fd_portfolio_for_grading_2026-07-20.prev.csv"
+    assert prev_grading.exists()
+    synced_gdf = pd.read_csv(cfg.output_dir / "fd_portfolio_for_grading_2026-07-20.csv")
+    assert "P1" not in set(synced_gdf["P"].astype(str))
 
-    # Revert draft restores disk baseline
+    # Revert draft clears in-memory override
     reverted = client.post("/api/slate/2026-07-20/revert-draft?sleeve=quarter_150")
     assert reverted.status_code == 200
     assert reverted.json()["has_applied_draft"] is False
 
-    # Verify output/ was NEVER mutated
-    output_mtimes_after = {p.name: p.stat().st_mtime_ns for p in cfg.output_dir.iterdir()}
-    assert output_mtimes_before == output_mtimes_after
+    # Verify all non-grading output/ artifacts (summary, players, pool, sim_matrices, review) were NEVER mutated
+    for fname, mtime_before in output_mtimes_before.items():
+        if fname == "fd_portfolio_for_grading_2026-07-20.csv":
+            continue
+        assert (cfg.output_dir / fname).stat().st_mtime_ns == mtime_before
 
 
 def test_stress_test_and_surgical_late_swap(tmp_path: Path) -> None:
@@ -498,15 +506,155 @@ def test_season_scoreboard_readonly_db_and_review_viewer(tmp_path: Path) -> None
     assert "Verified grading review." in body["reviews"][0]["markdown"]
 
 
+def test_bundle_cache_invalidation_top1_parity_disk_stances_sweat_fallback_and_dynamic_cors(tmp_path: Path) -> None:
+    import json
+    import os
+    from ui.backend.app.config import build_cors_origins
+    from ui.backend.app.data_loader import TOP_HIT_PAYOUT_MULT, load_slate_bundle
+
+    # 1. Dynamic CORS derives origins from host/port and never emits wildcard
+    origins = build_cors_origins(host="192.168.1.50", port=9001, extra_origins="*,http://myhost:9001")
+    assert "http://127.0.0.1:9001" in origins
+    assert "http://localhost:9001" in origins
+    assert "http://192.168.1.50:9001" in origins
+    assert "http://myhost:9001" in origins
+    assert "*" not in origins
+
+    cfg = _build_synthetic_slate(tmp_path)
+
+    # Seed a disk stance ban on P2 in players_2026-07-20.csv and add template_csv in summary JSON
+    p_path = cfg.output_dir / "players_2026-07-20.csv"
+    pdf = pd.read_csv(p_path)
+    pdf["stance_min_exposure"] = 0.0
+    pdf["stance_max_exposure"] = 1.0
+    pdf["stance_banned"] = False
+    pdf.loc[pdf["fd_player_id"] == "P2", "stance_max_exposure"] = 0.0
+    pdf.loc[pdf["fd_player_id"] == "P2", "stance_banned"] = True
+    pdf.to_csv(p_path, index=False)
+
+    # Populate a payout matrix with draws >= 25.0 so before/after top1_pct parity is non-trivial
+    npz_path = cfg.output_dir / "sim_matrices_2026-07-20.npz"
+    with np.load(npz_path, allow_pickle=False) as zf:
+        pm_new = zf["payout_quarter_150"].copy()
+        pm_new[:50, :] = 30.0  # 10% of 500 draws hit >= 25x (TOP_HIT_PAYOUT_MULT)
+        pm_new[50:150, :] = 15.0  # between 10x and 25x (would diverge under old 10x vs 25x mismatch!)
+        np.savez_compressed(
+            npz_path,
+            payout_quarter_150=pm_new,
+            lineup_keys=zf["lineup_keys"],
+            cand_player_idx=zf["cand_player_idx"],
+            player_ids=zf["player_ids"],
+        )
+
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # 2. Bundle cache auto-invalidates when summary JSON mtime changes
+    v1 = client.get("/api/slate/2026-07-20").json()
+    assert v1["n_games"] == 2
+    sum_path = cfg.output_dir / "slate_run_2026-07-20_summary.json"
+    meta = json.loads(sum_path.read_text(encoding="utf-8"))
+    meta["n_games"] = 4
+    sum_path.write_text(json.dumps(meta), encoding="utf-8")
+    # Bump mtime explicitly to avoid filesystem coarse timestamp granularity
+    st = sum_path.stat()
+    os.utime(sum_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    v2 = client.get("/api/slate/2026-07-20").json()
+    assert v2["n_games"] == 4
+
+    # 3. top1_pct parity (before == after == 10.0% at >=25x, NOT 30.0% at >=10x) AND disk stance P2 ban preserved even when UI sends {}!
+    reb = client.post(
+        "/api/slate/2026-07-20/rebalance",
+        json={
+            "sleeve": "quarter_150",
+            "b_mult": 2.0,
+            "max_pitcher_exposure": 0.50,
+            "max_batter_exposure": 0.60,
+            "max_stack_exposure": 0.60,
+            "min_uniques": 1,
+            "oos_ev_floor": 0.80,
+            "stance_min_pct": {},
+            "stance_max_pct": {},
+        },
+    )
+    assert reb.status_code == 200
+    rbody = reb.json()
+    assert TOP_HIT_PAYOUT_MULT == 25.0
+    assert rbody["before"]["top1_pct"] == pytest.approx(10.0, abs=0.1)
+    assert rbody["after"]["top1_pct"] == pytest.approx(10.0, abs=0.1)
+    assert rbody["diff"]["top1_pct"] == pytest.approx(0.0, abs=0.1)
+    assert rbody["params"]["n_bans"] >= 1  # Disk P2 ban preserved!
+
+    # 4. Sweat Room (away_team, home_team) fallback when game_pk is absent/0
+    pdf_no_pk = pdf.copy()
+    pdf_no_pk["game_pk"] = 0
+    pdf_no_pk.to_csv(p_path, index=False)
+    bundle_no_pk = load_slate_bundle("2026-07-20", cfg)
+    fake_sched = {
+        "dates": [
+            {
+                "games": [
+                    {
+                        "gamePk": 777001,
+                        "status": {"abstractGameState": "Live", "detailedState": "In Progress"},
+                        "linescore": {"currentInning": 3, "inningHalf": "Top", "outs": 1},
+                        "teams": {
+                            "away": {"team": {"abbreviation": "NYY"}, "score": 2},
+                            "home": {"team": {"abbreviation": "BOS"}, "score": 1},
+                        },
+                        "boxscore": {"teams": {"away": {"players": {}}, "home": {"players": {}}}},
+                    },
+                    {
+                        "gamePk": 777999,
+                        "status": {"abstractGameState": "Final", "detailedState": "Final"},
+                        "linescore": {"currentInning": 9, "inningHalf": "Bottom", "outs": 3},
+                        "teams": {
+                            "away": {"team": {"abbreviation": "CHC"}, "score": 5},
+                            "home": {"team": {"abbreviation": "STL"}, "score": 1},
+                        },
+                        "boxscore": {"teams": {"away": {"players": {}}, "home": {"players": {}}}},
+                    },
+                ]
+            }
+        ]
+    }
+    sweat = build_sweat_room_payload(
+        bundle_no_pk,
+        bundle_no_pk.grading_df,
+        sleeve="quarter_150",
+        replay_pct=None,
+        fetch_live=True,
+        schedule_fetcher=lambda _dt: fake_sched,
+    )
+    assert sweat["data_source"] == "mlb_stats_api_live"
+    assert [g["game_pk"] for g in sweat["games"]] == [777001]  # Matched NYY@BOS, excluded off-slate CHC@STL!
+
+
 @pytest.mark.skipif(
     not (REPO_ROOT / "output" / "sim_matrices_2026-07-20.npz").exists(),
     reason="Real 2026-07-20 GPU sim matrices not yet generated in output/",
 )
 def test_real_300_entry_2500_pool_rebalancer_under_2s(tmp_path: Path) -> None:
     """Benchmark the Interactive Re-Balancer on the real 300-entry / 2,500-pool 2026-07-20 slate (<2s)."""
+    iso_out = tmp_path / "output"
+    iso_out.mkdir(parents=True, exist_ok=True)
+    for fname in (
+        "sim_matrices_2026-07-20.npz",
+        "pool_2026-07-20.csv",
+        "players_2026-07-20.csv",
+        "slate_run_2026-07-20_summary.json",
+    ):
+        src_f = REPO_ROOT / "output" / fname
+        if src_f.exists():
+            (iso_out / fname).symlink_to(src_f)
+    shutil.copy2(
+        REPO_ROOT / "output" / "fd_portfolio_for_grading_2026-07-20.csv",
+        iso_out / "fd_portfolio_for_grading_2026-07-20.csv",
+    )
+
     cfg = UIConfig(
         repo_root=REPO_ROOT,
-        output_dir=REPO_ROOT / "output",
+        output_dir=iso_out,
         exports_dir=tmp_path / "exports",
         data_dir=REPO_ROOT / "data",
         db_path=REPO_ROOT / "data" / "slates.db",

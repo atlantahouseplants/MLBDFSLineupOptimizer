@@ -40,11 +40,14 @@ from slate_optimizer.ingestion.mlb_lineups_api import (
     apply_three_state_starter_gate,
     fetch_mlb_slate_lineup_states,
 )
+from slate_optimizer.ingestion.text_utils import normalize_mlb_team
 from slate_optimizer.optimizer.export import (
     _lineup_to_row,
     _parse_positions,
     _start_time_sort_key,
+    build_grading_df_from_upload_csv,
     extract_template_player_pool,
+    sync_grading_manifest_atomic,
 )
 from slate_optimizer.optimizer.slate_profiles import classify_contest_sleeve
 from slate_optimizer.optimizer.stances import (
@@ -72,14 +75,23 @@ class SwapSummary:
     unresolved_entries: List[str] = field(default_factory=list)
     qc_passed: bool = False
     qc_violations: List[str] = field(default_factory=list)
+    grading_synced: bool = False
+    grading_csv: Optional[str] = None
+    grading_backup_csv: Optional[str] = None
 
 
-def parse_now_cutoff(now_str: Optional[str]) -> Tuple[Optional[datetime], Optional[float]]:
+def parse_now_cutoff(
+    now_str: Optional[str],
+    *,
+    reference_et_date: Optional[datetime] = None,
+) -> Tuple[Optional[datetime], Optional[float]]:
     """Parse ``--now`` into ``(utc_datetime, et_minutes)``.
 
     Supports:
-      - ISO-8601 UTC/offset string (e.g. ``2026-07-20T23:30:00Z`` or ``2026-07-20T19:30:00-04:00``)
-      - ``HH:MM`` in US/Eastern (e.g. ``19:30`` -> ``1170.0`` minutes)
+      - ISO-8601 UTC/offset string (e.g. ``2026-07-21T04:05:00Z`` or ``2026-07-20T19:30:00-04:00``):
+        strictly UTC comparison with NO midnight ET minute wraparound (``et_minutes=None``).
+      - ``HH:MM`` in US/Eastern (e.g. ``19:30`` -> ``1170.0`` minutes, plus UTC when
+        ``reference_et_date`` is known from ``game_start_utc``).
       - ``None`` -> pre-lock (nothing locked yet).
     """
     if not now_str or not str(now_str).strip():
@@ -87,36 +99,75 @@ def parse_now_cutoff(now_str: Optional[str]) -> Tuple[Optional[datetime], Option
     txt = str(now_str).strip()
     if ":" in txt and "T" not in txt and "-" not in txt and len(txt) <= 5:
         hh, mm = txt.split(":", 1)
-        return None, float(int(hh) * 60 + int(mm))
+        h_i, m_i = int(hh), int(mm)
+        et_min = float(h_i * 60 + m_i)
+        if reference_et_date is not None:
+            dt_et = datetime(
+                reference_et_date.year,
+                reference_et_date.month,
+                reference_et_date.day,
+                h_i,
+                m_i,
+                tzinfo=ZoneInfo("America/New_York"),
+            )
+            return dt_et.astimezone(timezone.utc), et_min
+        return None, et_min
     cleaned = txt.replace("Z", "+00:00")
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=ZoneInfo("America/New_York"))
-    dt_utc = dt.astimezone(timezone.utc)
-    dt_et = dt_utc.astimezone(ZoneInfo("America/New_York"))
-    return dt_utc, float(dt_et.hour * 60 + dt_et.minute)
+    return dt.astimezone(timezone.utc), None
+
+
+def _parse_rec_start_utc(rec: Dict) -> Optional[datetime]:
+    for col in ("game_start_utc", "game_start_time"):
+        raw = str(rec.get(col, "") or "").strip()
+        if not raw or raw.lower() in ("nan", "none", "nat"):
+            continue
+        if "T" not in raw and "Z" not in raw and "+" not in raw and "-" not in raw:
+            continue
+        try:
+            g_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if g_dt.tzinfo is None:
+                g_dt = g_dt.replace(tzinfo=timezone.utc)
+            return g_dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _infer_slate_et_date(pdf: pd.DataFrame) -> Optional[datetime]:
+    for col in ("game_start_utc", "game_start_time"):
+        if col not in pdf.columns:
+            continue
+        parsed = pd.to_datetime(pdf[col], errors="coerce", utc=True).dropna()
+        if not parsed.empty:
+            earliest_et = parsed.min().tz_convert(ZoneInfo("America/New_York"))
+            return earliest_et.to_pydatetime()
+    return None
 
 
 def _is_player_locked(rec: Dict, now_utc: Optional[datetime], now_et_min: Optional[float]) -> bool:
-    """Return True iff the player's game has already reached first pitch (``start <= now``)."""
+    """Return True iff the player's game has reached first pitch (``start <= now``).
+
+    Strictly compares UTC timestamps (no midnight ET wraparound) and **fails closed**
+    (``True`` / locked) whenever ``--now`` is set and the player lacks a parseable
+    start timestamp.
+    """
     if now_utc is None and now_et_min is None:
         return False
-    raw_utc = str(rec.get("game_start_utc", "") or "").strip()
-    if now_utc is not None and raw_utc:
-        try:
-            g_dt = datetime.fromisoformat(raw_utc.replace("Z", "+00:00"))
-            if g_dt.tzinfo is None:
-                g_dt = g_dt.replace(tzinfo=timezone.utc)
-            return g_dt.astimezone(timezone.utc) <= now_utc
-        except ValueError:
-            pass
-    raw_min = rec.get("game_start_minutes")
-    if now_et_min is not None and raw_min is not None and not pd.isna(raw_min):
-        try:
-            return float(raw_min) <= now_et_min
-        except (TypeError, ValueError):
-            pass
-    return False
+    g_dt = _parse_rec_start_utc(rec)
+    if now_utc is not None and g_dt is not None:
+        return g_dt <= now_utc
+    if now_et_min is not None:
+        raw_min = rec.get("game_start_minutes")
+        if raw_min is not None and not pd.isna(raw_min):
+            try:
+                return float(raw_min) <= now_et_min
+            except (TypeError, ValueError):
+                pass
+    # Fail-closed: never unlock a slot when --now is set and start timestamp is missing!
+    return True
 
 
 def _is_true(val: object) -> bool:
@@ -254,8 +305,8 @@ def _lineup_valid_rules(
     for s_i, r in enumerate(recs):
         if not _fits_slot(r, s_i):
             return False
-    p_opp = str(recs[0].get("opponent_code", "") or "").upper().strip()
-    h_teams = [str(r.get("team_code", "") or "").upper().strip() for r in recs[1:]]
+    p_opp = normalize_mlb_team(recs[0].get("opponent_code", "") or recs[0].get("opponent", ""))
+    h_teams = [normalize_mlb_team(r.get("team_code", "") or r.get("team", "")) for r in recs[1:]]
     if p_opp and p_opp in h_teams:
         return False
     if h_teams and max(Counter(h_teams).values()) > 4:
@@ -265,7 +316,7 @@ def _lineup_valid_rules(
 
 def _primary_stack_team(pids: Sequence[str], pmap: Dict[str, Dict], exclude_slot: Optional[int] = None) -> str:
     h_teams = [
-        str(pmap[pids[s]].get("team_code", "") or "").upper().strip()
+        normalize_mlb_team(pmap[pids[s]].get("team_code", "") or pmap[pids[s]].get("team", ""))
         for s in range(1, 9)
         if s != exclude_slot and pids[s] in pmap
     ]
@@ -287,6 +338,9 @@ def swap_scratches_on_card(
     opener_ip_cutoff: float = 2.5,
     stances_csv: Optional[Path | str] = None,
     weather_flags_csv: Optional[Path | str] = None,
+    commit_grading: bool = False,
+    grading_csv: Optional[Path | str] = None,
+    dry_run: bool = False,
 ) -> SwapSummary:
     """Perform frozen-card surgical late swaps and run hard QC validation."""
     src = Path(source_csv)
@@ -294,9 +348,9 @@ def swap_scratches_on_card(
     if src.resolve() == dst.resolve():
         raise ValueError(f"Refusing to overwrite frozen source card in-place: {src}")
 
-    now_utc, now_et_min = parse_now_cutoff(now_str)
     pdf = players_df.copy()
     pdf["fd_player_id"] = pdf["fd_player_id"].astype(str).str.strip()
+    now_utc, now_et_min = parse_now_cutoff(now_str, reference_et_date=_infer_slate_et_date(pdf))
     if stances_csv is not None:
         pdf, _, _ = apply_stances_to_dataset(pdf, load_stances_csv(stances_csv))
     if weather_flags_csv is not None:
@@ -631,6 +685,16 @@ def swap_scratches_on_card(
     summary.qc_violations = list(qc.hard_violations)
     if summary.unresolved_entries:
         summary.qc_violations.append(f"Unresolved broken unlocked entries: {summary.unresolved_entries[:5]}")
+
+    if commit_grading and (not dry_run) and summary.qc_passed and grading_csv is not None:
+        g_path = Path(grading_csv)
+        existing_gdf = pd.read_csv(g_path) if g_path.exists() else None
+        updated_gdf = build_grading_df_from_upload_csv(dst, pdf, existing_grading_df=existing_gdf)
+        synced_path, prev_path = sync_grading_manifest_atomic(g_path, updated_gdf)
+        summary.grading_synced = True
+        summary.grading_csv = str(synced_path)
+        summary.grading_backup_csv = str(prev_path) if prev_path is not None else None
+
     return summary
 
 
@@ -656,7 +720,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--pool-csv", type=Path, default=None, help="Optional sleeve-matched backup lineup pool CSV for pre-lock PPD/SP repair.")
     ap.add_argument("--slate-lock-utc", default=None, help="Optional ISO-8601 UTC slate lock cutoff for doubleheader-safe live lineup fetch.")
     ap.add_argument("--fetch-live-lineups", action="store_true", help="Refresh 3-state confirmed lineups & weather from MLB Stats API.")
-    ap.add_argument("--date", default=None, help="Slate date YYYY-MM-DD (used with --fetch-live-lineups).")
+    ap.add_argument("--date", default=None, help="Slate date YYYY-MM-DD (used with --fetch-live-lineups and grading manifest sync).")
+    ap.add_argument("--grading-csv", type=Path, default=None, help="Canonical grading manifest CSV (defaults to output/fd_portfolio_for_grading_<date>.csv when --date is set).")
+    ap.add_argument("--commit-grading", action=argparse.BooleanOptionalAction, default=True, help="Atomically sync fd_portfolio_for_grading_<date>.csv (with .prev.csv backup) on committed swaps (default: True).")
+    ap.add_argument("--dry-run", action="store_true", help="Preview swap without syncing grading manifest.")
     ap.add_argument("--stances", type=Path, default=None, help="Optional stances_YYYY-MM-DD.csv.")
     ap.add_argument("--weather-flags", type=Path, default=None, help="Optional weather_flags_YYYY-MM-DD.csv.")
     ap.add_argument("--reopt-ev-threshold", type=float, default=None, help="Opt-in EV/proj gain threshold to upgrade healthy unlocked bats.")
@@ -684,6 +751,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         players_df, _ = apply_three_state_starter_gate(players_df, states)
 
     pool_lineups = _load_backup_pool_csv(args.pool_csv) if args.pool_csv is not None else None
+    resolved_grading_csv = args.grading_csv
+    if resolved_grading_csv is None and args.date:
+        resolved_grading_csv = REPO_ROOT / "output" / f"fd_portfolio_for_grading_{args.date}.csv"
+
     res = swap_scratches_on_card(
         args.source,
         args.output,
@@ -693,6 +764,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         reopt_ev_threshold=args.reopt_ev_threshold,
         stances_csv=args.stances,
         weather_flags_csv=args.weather_flags,
+        commit_grading=bool(args.commit_grading and not args.dry_run and resolved_grading_csv is not None),
+        grading_csv=resolved_grading_csv,
+        dry_run=bool(args.dry_run),
     )
 
     if args.json:

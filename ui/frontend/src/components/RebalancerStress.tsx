@@ -50,6 +50,7 @@ export function RebalancerStress({ data, stanceMin, stanceMax, onSlateUpdated }:
 
   const [swapNow, setSwapNow] = useState("");
   const [swapScratchPid, setSwapScratchPid] = useState("");
+  const [swapFetchLive, setSwapFetchLive] = useState(false);
   const [swapLoading, setSwapLoading] = useState(false);
   const [swapRes, setSwapRes] = useState<LateSwapResponse | null>(null);
   const [swapErr, setSwapErr] = useState<string | null>(null);
@@ -206,6 +207,7 @@ export function RebalancerStress({ data, stanceMin, stanceMax, onSlateUpdated }:
         now_str: swapNow.trim() || null,
         scratch_player_ids: swapScratchPid ? [swapScratchPid] : [],
         apply_export: applyExport,
+        fetch_live_lineups: swapFetchLive,
       });
       setSwapRes(res);
     } catch (e) {
@@ -403,6 +405,7 @@ export function RebalancerStress({ data, stanceMin, stanceMax, onSlateUpdated }:
           <div className="mt-3 text-xs text-[#4ade80] bg-[#0f2419] border border-[#166534] rounded p-2.5 font-mono">
             QC PASSED (0 violations) — {exportRes.filled_entries}/{exportRes.total_entries} entries written to{" "}
             <span className="text-white">exports/{exportRes.filename}</span>
+            {exportRes.grading_synced && " (grading manifest synced)"}
           </div>
         )}
 
@@ -567,6 +570,18 @@ export function RebalancerStress({ data, stanceMin, stanceMax, onSlateUpdated }:
             </select>
           </div>
 
+          <div className="flex flex-wrap items-center gap-3 mb-3 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-[#b9c7d8] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={swapFetchLive}
+                onChange={(e) => setSwapFetchLive(e.target.checked)}
+                className="accent-[#38bdf8]"
+              />
+              <span>Refresh Live MLB Lineups</span>
+            </label>
+          </div>
+
           <div className="flex gap-2">
             <button
               type="button"
@@ -606,7 +621,16 @@ export function RebalancerStress({ data, stanceMin, stanceMax, onSlateUpdated }:
                 Locked slots preserved: {swapRes.locked_slots_preserved} | Pool repairs: {swapRes.pool_repairs}
               </div>
               {swapRes.applied && swapRes.filename && (
-                <div className="text-[#4ade80]">Exported: exports/{swapRes.filename}</div>
+                <div className="text-[#4ade80]">
+                  Exported: exports/{swapRes.filename}
+                  {swapRes.grading_synced && " (grading manifest synced)"}
+                </div>
+              )}
+              {swapRes.live_lineups_refreshed && (
+                <div className="text-[#38bdf8]">Live MLB lineups refreshed from Stats API.</div>
+              )}
+              {swapRes.live_lineups_error && (
+                <div className="text-[#fbbf24]">Live lineup refresh warning: {swapRes.live_lineups_error}</div>
               )}
             </div>
           )}

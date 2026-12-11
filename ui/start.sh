@@ -39,7 +39,7 @@ if [[ ! -f "$FRONTEND_DIR/dist/index.html" ]]; then
 fi
 
 echo "[mlb-ui] Launching MLB DFS 2027 Command Center at http://${HOST}:${PORT}"
-exec env -u PYTHONPATH "$PYTHON_BIN" -m uvicorn ui.backend.app.main:app \
+exec env -u PYTHONPATH MLB_UI_HOST="$HOST" MLB_UI_PORT="$PORT" "$PYTHON_BIN" -m uvicorn ui.backend.app.main:app \
   --app-dir "$REPO_ROOT" \
   --host "$HOST" \
   --port "$PORT"

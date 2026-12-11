@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import csv
+import os
+import shutil
+import tempfile
 import warnings
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -549,6 +553,30 @@ def write_fanduel_template_positional(
     return filled, total_entry_rows
 
 
+GRADING_PORTFOLIO_COLUMNS: Tuple[str, ...] = (
+    "entry_id",
+    "contest_id",
+    "contest_name",
+    "entry_fee",
+    "sleeve",
+    "P",
+    "C/1B",
+    "2B",
+    "3B",
+    "SS",
+    "OF1",
+    "OF2",
+    "OF3",
+    "UTIL",
+    "salary",
+    "proj_mean",
+    "oos_ev",
+    "pitcher_id",
+    "pitcher_name",
+    "primary_stack",
+)
+
+
 def write_grading_portfolio_csv(
     records: Sequence[Dict[str, object]],
     output_path: Path | str,
@@ -556,41 +584,177 @@ def write_grading_portfolio_csv(
     """Write canonical ``output/fd_portfolio_for_grading_<date>.csv`` at export time."""
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    cols = [
-        "entry_id",
-        "contest_id",
-        "contest_name",
-        "entry_fee",
-        "sleeve",
-        "P",
-        "C/1B",
-        "2B",
-        "3B",
-        "SS",
-        "OF1",
-        "OF2",
-        "OF3",
-        "UTIL",
-        "salary",
-        "proj_mean",
-        "oos_ev",
-        "pitcher_id",
-        "pitcher_name",
-        "primary_stack",
-    ]
-    df = pd.DataFrame(list(records), columns=cols)
+    df = pd.DataFrame(list(records), columns=list(GRADING_PORTFOLIO_COLUMNS))
     df.to_csv(dst, index=False)
     return dst
 
 
+def sync_grading_manifest_atomic(
+    grading_path: Path | str,
+    updated_df: pd.DataFrame,
+) -> Tuple[Path, Optional[Path]]:
+    """Archive ``.prev.csv`` backup and atomically replace ``fd_portfolio_for_grading_<date>.csv``."""
+    dst = Path(grading_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    prev_path: Optional[Path] = None
+
+    if dst.exists():
+        candidate_prev = dst.with_name(f"{dst.stem}.prev.csv")
+        fd_prev, tmp_prev = tempfile.mkstemp(prefix=".prev_", suffix=".csv", dir=str(dst.parent))
+        os.close(fd_prev)
+        try:
+            shutil.copy2(dst, tmp_prev)
+            os.replace(tmp_prev, candidate_prev)
+            prev_path = candidate_prev
+        except Exception:
+            try:
+                os.unlink(tmp_prev)
+            except OSError:
+                pass
+            raise
+
+    out_df = updated_df.copy()
+    for col in GRADING_PORTFOLIO_COLUMNS:
+        if col not in out_df.columns:
+            out_df[col] = ""
+    out_df = out_df[list(GRADING_PORTFOLIO_COLUMNS)]
+
+    fd_tmp, tmp_dst = tempfile.mkstemp(prefix=".grading_", suffix=".csv", dir=str(dst.parent))
+    os.close(fd_tmp)
+    try:
+        out_df.to_csv(tmp_dst, index=False)
+        os.replace(tmp_dst, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
+
+    return dst, prev_path
+
+
+def build_grading_df_from_upload_csv(
+    upload_csv: Path | str,
+    players_df: pd.DataFrame,
+    *,
+    existing_grading_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """Rebuild canonical grading manifest rows 1:1 from a validated FanDuel upload CSV."""
+    from slate_optimizer.optimizer.slate_profiles import classify_contest_sleeve
+
+    src = Path(upload_csv)
+    pmap: Dict[str, Dict] = {}
+    if players_df is not None and not players_df.empty and "fd_player_id" in players_df.columns:
+        pdf = players_df.copy()
+        pdf["fd_player_id"] = pdf["fd_player_id"].astype(str).str.strip()
+        pmap = pdf.drop_duplicates("fd_player_id").set_index("fd_player_id").to_dict("index")
+
+    existing_by_eid: Dict[str, Dict] = {}
+    if existing_grading_df is not None and not existing_grading_df.empty and "entry_id" in existing_grading_df.columns:
+        edf = existing_grading_df.copy()
+        edf["entry_id"] = edf["entry_id"].astype(str).str.strip()
+        existing_by_eid = edf.drop_duplicates("entry_id").set_index("entry_id").to_dict("index")
+
+    def _strip_id(tok: str) -> str:
+        t = str(tok or "").strip().strip('"')
+        return t.split(":", 1)[0].strip() if ":" in t else t
+
+    records: List[Dict[str, object]] = []
+    with open(src, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if not header:
+            return pd.DataFrame(columns=list(GRADING_PORTFOLIO_COLUMNS))
+        is_template = bool(header[0].strip().lower() == "entry_id")
+        slot_offset = 4 if is_template else 0
+
+        for idx, row in enumerate(reader, start=1):
+            if is_template:
+                first_cell = row[0].strip().strip('"') if row else ""
+                if not first_cell.isdigit():
+                    continue
+                eid = first_cell
+                cid = row[1].strip().strip('"') if len(row) > 1 else ""
+                cname = row[2].strip().strip('"') if len(row) > 2 else ""
+                fee_raw = (row[3].strip().strip('"') if len(row) > 3 else "0").replace("$", "").replace(",", "")
+                try:
+                    fee = float(fee_raw)
+                except ValueError:
+                    fee = 0.25
+            else:
+                if not row or not any(c.strip() for c in row):
+                    continue
+                eid = str(idx)
+                cid = "UPLOAD"
+                cname = "MLB GPP"
+                fee = 0.25
+
+            slots = [str(t).strip() for t in row[slot_offset : slot_offset + 9]]
+            if len(slots) != 9:
+                continue
+            pids = [_strip_id(s) for s in slots]
+            prev = existing_by_eid.get(eid, {})
+            sleeve = str(prev.get("sleeve") or classify_contest_sleeve(cname, fee, 150))
+            oos_val = prev.get("oos_ev", 1.0)
+            try:
+                oos_f = float(oos_val)
+            except (TypeError, ValueError):
+                oos_f = 1.0
+
+            recs = [pmap.get(pid, {}) for pid in pids]
+            tot_sal = int(sum(int(float(r.get("salary", 0) or 0)) for r in recs))
+            tot_proj = round(float(sum(float(r.get("proj_fd_mean", 0.0) or 0.0) for r in recs)), 2)
+            p_name = str(recs[0].get("full_name", "") or prev.get("pitcher_name", ""))
+            h_teams = [
+                str(r.get("team_code", "") or r.get("team", "") or "").upper().strip()
+                for r in recs[1:]
+                if str(r.get("team_code", "") or r.get("team", "") or "").strip()
+            ]
+            if h_teams:
+                top_tm, top_cnt = sorted(Counter(h_teams).items(), key=lambda kv: (-kv[1], kv[0]))[0]
+                prim_stack = f"{top_tm}x{top_cnt}"
+            else:
+                prim_stack = str(prev.get("primary_stack", ""))
+
+            records.append(
+                {
+                    "entry_id": eid,
+                    "contest_id": cid or str(prev.get("contest_id", "")),
+                    "contest_name": cname or str(prev.get("contest_name", "")),
+                    "entry_fee": fee,
+                    "sleeve": sleeve,
+                    "P": slots[0],
+                    "C/1B": slots[1],
+                    "2B": slots[2],
+                    "3B": slots[3],
+                    "SS": slots[4],
+                    "OF1": slots[5],
+                    "OF2": slots[6],
+                    "OF3": slots[7],
+                    "UTIL": slots[8],
+                    "salary": tot_sal,
+                    "proj_mean": tot_proj,
+                    "oos_ev": round(oos_f, 4),
+                    "pitcher_id": pids[0],
+                    "pitcher_name": p_name,
+                    "primary_stack": prim_stack,
+                }
+            )
+    return pd.DataFrame(records, columns=list(GRADING_PORTFOLIO_COLUMNS))
+
+
 __all__ = [
     "FANDUEL_UPLOAD_COLUMNS",
+    "GRADING_PORTFOLIO_COLUMNS",
     "assign_lineups_to_contests",
+    "build_grading_df_from_upload_csv",
     "deal_sleeve_lineups_stride",
     "extract_template_entries",
     "extract_template_player_pool",
     "lineup_pitcher_and_primary_stack",
     "lineups_to_fanduel_upload",
+    "sync_grading_manifest_atomic",
     "lineups_to_fanduel_template",
     "validate_fanduel_lineups",
     "write_fanduel_template_positional",

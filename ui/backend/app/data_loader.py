@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,10 +12,37 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from .config import UIConfig
+from .config import REPO_ROOT, UIConfig
+
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from slate_optimizer.ingestion.text_utils import normalize_mlb_team
 
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 _SLOT_COLS = ("P", "C/1B", "2B", "3B", "SS", "OF1", "OF2", "OF3", "UTIL")
+# Unified top-hit threshold matching JointPortfolioResult.p_top_hit (>= 25x single-lineup payout)
+TOP_HIT_PAYOUT_MULT: float = 25.0
+
+
+def slate_files_fingerprint(slate_date: str, cfg: UIConfig) -> Tuple[Tuple[str, int], ...]:
+    """Return mtime_ns fingerprint for a slate's output files to auto-invalidate cache."""
+    out_dir = cfg.output_dir
+    names = (
+        f"slate_run_{slate_date}_summary.json",
+        f"fd_portfolio_for_grading_{slate_date}.csv",
+        f"players_{slate_date}.csv",
+        f"pool_{slate_date}.csv",
+        f"sim_matrices_{slate_date}.npz",
+    )
+    fp: List[Tuple[str, int]] = []
+    for nm in names:
+        p = out_dir / nm
+        try:
+            fp.append((nm, p.stat().st_mtime_ns if p.exists() else -1))
+        except OSError:
+            fp.append((nm, -1))
+    return tuple(fp)
 
 
 class PoolSimAlignmentError(RuntimeError):
@@ -140,14 +168,29 @@ def load_slate_bundle(slate_date: str, cfg: UIConfig) -> SlateBundle:
     alignment_ok = True
     alignment_error: Optional[str] = None
 
-    # Detect original FanDuel template if referenced in source_mode
+    # Detect original FanDuel template from explicit summary['template_csv'] first,
+    # then export['template_csv'], then legacy source_mode fallback.
     template_path: Optional[Path] = None
-    src_mode = str(summary.get("source_mode", ""))
-    if src_mode.startswith("template_fppg_dry_run:"):
-        tname = src_mode.split(":", 1)[1].strip()
-        cand_t = cfg.repo_root / tname
-        if cand_t.exists():
-            template_path = cand_t
+    explicit_tpl = summary.get("template_csv") or (
+        (summary.get("export") or {}).get("template_csv")
+        if isinstance(summary.get("export"), dict)
+        else None
+    )
+    if explicit_tpl:
+        cand_explicit = Path(str(explicit_tpl))
+        if not cand_explicit.is_absolute():
+            cand_explicit = cfg.repo_root / cand_explicit
+        if cand_explicit.exists():
+            template_path = cand_explicit
+    if template_path is None:
+        src_mode = str(summary.get("source_mode", ""))
+        if src_mode.startswith("template_fppg_dry_run:"):
+            tname = src_mode.split(":", 1)[1].strip()
+            for base in (cfg.repo_root, cfg.repo_root / "tests" / "fixtures"):
+                cand_t = base / tname
+                if cand_t.exists():
+                    template_path = cand_t
+                    break
 
     if npz_path.exists() and not pool_df.empty:
         try:
@@ -284,7 +327,7 @@ def compute_slate_view_payload(
             if _safe_str(rec.get("weather_flag"), "GREEN").upper() == "YELLOW_DELAY":
                 has_yellow = True
             if s_i > 0:
-                tm = _safe_str(rec.get("team_code")).upper()
+                tm = normalize_mlb_team(_safe_str(rec.get("team_code")) or _safe_str(rec.get("team")))
                 if tm:
                     h_teams.append(tm)
         if has_unconf:
@@ -341,7 +384,7 @@ def compute_slate_view_payload(
             net = w_dollars - total_buyin
             q10 = np.quantile(net, 0.10)
             correlated_cvar10 = float(net[net <= q10].mean()) if np.any(net <= q10) else float(q10)
-            correlated_p_top1 = float(np.mean(pm[:, matched_cis].max(axis=1) >= 10.0))
+            correlated_p_top1 = float(np.mean(pm[:, matched_cis].max(axis=1) >= TOP_HIT_PAYOUT_MULT))
 
     # Build Pitcher & Batter exposure tables
     pitcher_rows: List[Dict[str, object]] = []
@@ -359,8 +402,8 @@ def compute_slate_view_payload(
         row_obj = {
             "fd_player_id": pid,
             "full_name": _safe_str(rec.get("full_name")),
-            "team_code": _safe_str(rec.get("team_code")),
-            "opponent_code": _safe_str(rec.get("opponent_code")),
+            "team_code": normalize_mlb_team(_safe_str(rec.get("team_code")) or _safe_str(rec.get("team"))),
+            "opponent_code": normalize_mlb_team(_safe_str(rec.get("opponent_code")) or _safe_str(rec.get("opponent"))),
             "position": _safe_str(rec.get("roster_position")) or _safe_str(rec.get("position")),
             "salary": _safe_int(rec.get("salary"), 0),
             "proj_mean": round(proj_mean_val, 2),
@@ -442,7 +485,7 @@ def compute_slate_view_payload(
             "field_realism_note": str((bundle.summary.get("gpu_ensemble") or {}).get("field_realism_note", "")),
         },
         "pitchers": pitcher_rows,
-        "batters": batter_rows[:120],
+        "batters": batter_rows,
         "stack_matrix": stack_rows,
         "lineups": lineups_payload,
     }
