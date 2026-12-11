@@ -240,9 +240,10 @@ def _expand_seeds_fast(
     *,
     target_total: int,
     min_salary: int,
+    contrarian_allowed_teams: Optional[Sequence[str]] = None,
     seed: int = 2027,
 ) -> Tuple[List[np.ndarray], List[str]]:
-    """Expand HiGHS MILP seeds via constraint-preserving local 1-swap / 2-swap / SP-swap mutations."""
+    """Expand HiGHS MILP seeds via stack-preserving local 1-swap / 2-swap / SP-swap mutations."""
     rng = np.random.default_rng(seed)
     n_players = len(eligible_df)
     roles = eligible_df["player_type"].astype(str).str.lower().to_numpy()
@@ -255,6 +256,11 @@ def _expand_seeds_fast(
         _parse_pos_tokens(p, rp)
         for p, rp in zip(eligible_df["position"].tolist(), eligible_df["roster_position"].tolist())
     ]
+    contrarian_set: set[str] = (
+        {str(t).upper().strip() for t in contrarian_allowed_teams if str(t).strip()}
+        if contrarian_allowed_teams
+        else set()
+    )
 
     p_pool = np.flatnonzero(is_p)
     b_pool = np.flatnonzero(~is_p)
@@ -298,7 +304,7 @@ def _expand_seeds_fast(
             return int(pool[rng.integers(0, len(pool))])
         return int(rng.choice(pool, p=w / s))
 
-    def _is_legal(arr: np.ndarray, floor_p: float) -> bool:
+    def _is_legal(arr: np.ndarray, floor_p: float, parent_tag: str = "") -> bool:
         tot_s = int(sals[arr].sum())
         if tot_s > SALARY_CAP or tot_s < min_salary:
             return False
@@ -315,13 +321,27 @@ def _expand_seeds_fast(
         b_teams = teams[b_idx]
         if np.any(b_teams == p_opp):
             return False
-        _, cnts = np.unique(b_teams, return_counts=True)
-        if int(cnts.max()) > MAX_HITTERS_PER_TEAM:
+        u_teams, cnts = np.unique(b_teams, return_counts=True)
+        max_cnt = int(cnts.max())
+        if max_cnt > MAX_HITTERS_PER_TEAM:
             return False
+        # Preserve primary stack shape: >= 4 hitters from primary team OR >= 3-3 dual stack
+        # (never allow mutations to dissolve MILP stacks into 3-2-1-1-1 rainbows).
+        cnts_desc = np.sort(cnts)[::-1]
+        has_valid_stack = (int(cnts_desc[0]) >= 4) or (
+            len(cnts_desc) >= 2 and int(cnts_desc[0]) >= 3 and int(cnts_desc[1]) >= 3
+        )
+        if not has_valid_stack:
+            return False
+        # Enforce contrarian implied-total floor on primary stack team(s) for contrarian mutations
+        if parent_tag == "contrarian_leverage" and contrarian_set:
+            prim_teams = u_teams[cnts == max_cnt]
+            if any(str(tm) not in contrarian_set for tm in prim_teams):
+                return False
         return _lineup_has_valid_fd_slots(arr, is_p, pos_sets)
 
     seed_base_n = len(out_rows)
-    max_attempts = max(25_000, (target_total - seed_base_n) * 18)
+    max_attempts = max(35_000, (target_total - seed_base_n) * 28)
     attempts = 0
     relax_stage = 0
 
@@ -341,32 +361,43 @@ def _expand_seeds_fast(
         move_r = float(rng.random())
         p_pos_in_arr = int(np.flatnonzero(is_p[cand])[0])
         b_pos_in_arr = np.flatnonzero(~is_p[cand])
+        b_teams_cur = teams[cand[b_pos_in_arr]]
+        u_tm_cur, cnt_cur = np.unique(b_teams_cur, return_counts=True)
+        # Identify protected stack teams (any team with >= 3 batters in the seed)
+        stack_teams_cur = {str(u_tm_cur[i]) for i in range(len(u_tm_cur)) if int(cnt_cur[i]) >= 3}
 
         if move_r < 0.18 and len(p_pool) > 1:
             # Move 1: Pitcher swap (non-opposing to all 8 hitters)
-            b_tset = set(teams[cand[b_pos_in_arr]].tolist())
+            b_tset = set(b_teams_cur.tolist())
             valid_ps = [int(pi) for pi in p_pool if int(pi) != int(cand[p_pos_in_arr]) and opps[int(pi)] not in b_tset]
             if not valid_ps:
                 continue
             cand[p_pos_in_arr] = _pick_weighted(np.array(valid_ps, dtype=np.int64))
-            # Optionally adjust 1 batter if over salary cap
+            # Optionally adjust 1 batter if over salary cap (prefer same-team or non-stack batter)
             if int(sals[cand].sum()) > SALARY_CAP:
                 b_slot = int(rng.choice(b_pos_in_arr))
                 old_b = int(cand[b_slot])
-                toks = list(pos_sets[old_b])
-                if toks:
-                    pool_t = by_pos.get(toks[0], b_pool)
-                    cheaper = pool_t[sals[pool_t] <= sals[old_b] - (int(sals[cand].sum()) - SALARY_CAP)]
-                    if len(cheaper) > 0:
-                        cand[b_slot] = _pick_weighted(cheaper)
+                old_tm = str(teams[old_b])
+                need_save = int(sals[cand].sum()) - SALARY_CAP
+                if old_tm in stack_teams_cur:
+                    pool_t = by_team.get(old_tm, b_pool)
+                else:
+                    toks = list(pos_sets[old_b])
+                    pool_t = by_pos.get(toks[0], b_pool) if toks else b_pool
+                cheaper = pool_t[sals[pool_t] <= sals[old_b] - need_save]
+                if len(cheaper) > 0:
+                    cand[b_slot] = _pick_weighted(cheaper)
             new_tag = f"{parent_tag}:sp_swap"
         elif move_r < 0.72:
-            # Move 2: Same-position or same-team 1-batter swap (preserves stack shape & positions)
+            # Move 2: Stack-preserving 1-batter swap (stay in-team when mutating a stack member)
             b_slot = int(rng.choice(b_pos_in_arr))
             old_b = int(cand[b_slot])
+            old_tm = str(teams[old_b])
             toks = list(pos_sets[old_b])
-            if float(rng.random()) < 0.45:
-                pool_c = by_team.get(str(teams[old_b]), b_pool)
+            if old_tm in stack_teams_cur:
+                pool_c = by_team.get(old_tm, b_pool)
+            elif float(rng.random()) < 0.40:
+                pool_c = by_team.get(old_tm, b_pool)
             elif toks:
                 pool_c = by_pos.get(toks[0], b_pool)
             else:
@@ -376,12 +407,16 @@ def _expand_seeds_fast(
             cand[b_slot] = _pick_weighted(pool_c)
             new_tag = f"{parent_tag}:bat1_swap"
         else:
-            # Move 3: Correlated 2-batter swap (keeps salary near cap & creates fresh combos)
+            # Move 3: Stack-preserving 2-batter swap (in-team for stack members, positional for fill)
             slots2 = rng.choice(b_pos_in_arr, size=2, replace=False)
             for b_slot in slots2:
                 old_b = int(cand[int(b_slot)])
-                toks = list(pos_sets[old_b])
-                pool_c = by_pos.get(toks[0], b_pool) if toks else b_pool
+                old_tm = str(teams[old_b])
+                if old_tm in stack_teams_cur:
+                    pool_c = by_team.get(old_tm, b_pool)
+                else:
+                    toks = list(pos_sets[old_b])
+                    pool_c = by_pos.get(toks[0], b_pool) if toks else b_pool
                 if len(pool_c) > 0:
                     cand[int(b_slot)] = _pick_weighted(pool_c)
             new_tag = f"{parent_tag}:bat2_swap"
@@ -389,7 +424,7 @@ def _expand_seeds_fast(
         key = tuple(int(x) for x in np.sort(cand))
         if key in seen:
             continue
-        if _is_legal(cand, proj_floor):
+        if _is_legal(cand, proj_floor, parent_tag=parent_tag):
             seen.add(key)
             out_rows.append(cand)
             out_tags.append(new_tag)
@@ -600,7 +635,7 @@ def build_stratified_candidate_pool(
                 f"team_stack_{tm}",
                 market_df,
                 per_tm,
-                ((4,), (3,)),
+                ((4,), (3, 3)),
                 {
                     "min_salary": max(32_000, prof.min_salary - 500),
                     "min_uniques": 2,
@@ -665,6 +700,7 @@ def build_stratified_candidate_pool(
         eligible,
         target_total=target_n,
         min_salary=max(31_500, prof.min_salary - 600),
+        contrarian_allowed_teams=contrarian_teams,
         seed=seed + 999,
     )
 

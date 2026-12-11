@@ -159,11 +159,19 @@ def test_stratified_highs_pool_enforces_bans_openers_weather_and_total_floor() -
             team_stack_seen.add(target_tm)
     assert len(team_stack_seen) >= 4
 
-    # Contrarian MILP seeds must NOT use dead 3.1-run teams T08/T09 as their primary 3+/4-man stack
+    # Contrarian MILP seeds AND expanded contrarian mutations must NOT use dead 3.1-run teams T08/T09 as primary stack
     for lu, tag in zip(pool.lineups, pool.regime_tags):
-        if tag == "contrarian_leverage":
-            bats = lu.dataframe[lu.dataframe["player_type"] != "pitcher"]
-            vc = bats["team_code"].value_counts()
-            top_tm, top_cnt = vc.index[0], int(vc.iloc[0])
+        bats = lu.dataframe[lu.dataframe["player_type"] != "pitcher"]
+        vc = bats["team_code"].value_counts()
+        cnts_desc = vc.to_numpy(dtype=int)
+        # Every single lineup (MILP seed or expanded mutation) must preserve >= 4-stack or >= 3-3 stack shape
+        assert (cnts_desc[0] >= 4) or (len(cnts_desc) >= 2 and cnts_desc[0] >= 3 and cnts_desc[1] >= 3), (
+            f"Expanded/seed lineup ({tag}) dissolved into rainbow shape: {cnts_desc.tolist()}"
+        )
+        if tag == "contrarian_leverage" or tag.startswith("contrarian_leverage:"):
+            top_cnt = int(vc.iloc[0])
+            prim_teams = vc[vc == top_cnt].index.tolist()
             assert top_cnt >= 3
-            assert top_tm not in {"T08", "T09"}
+            assert all(tm not in {"T08", "T09"} for tm in prim_teams), (
+                f"Contrarian lineup ({tag}) violated implied-total floor with primary stack {prim_teams}"
+            )

@@ -202,3 +202,59 @@ def test_field_too_weak_guardrail_and_json_profile_override(tmp_path: Path) -> N
     prof = load_field_tier_profile("quarter_150", config_dir=tmp_path)
     assert prof.sharp_pct == 0.42
     assert prof.min_pitcher_salary == 7000
+
+
+def test_disjoint_stack_shapes_match_config_non_zero_dupes_and_batting_order_clusters() -> None:
+    """Verify disjoint (T1, T2, fill) slot partitioning, non-zero dupes, and 1-5 / 8-9-1-2 clustering."""
+    df = _synthetic_mlb_slate(n_games=6)
+    # Assign realistic MLB batting orders (OFs spread across 1-5 and 6-9, not all buried in 6-8)
+    realistic_order_map = [9, 3, 6, 4, 2, 1, 5, 7, 8]  # maps [C,1B,2B,3B,SS,OF,OF,OF,1B/OF] -> realistic spots 1..9
+    df["batting_order_position"] = np.nan
+    df["is_confirmed_lineup"] = True
+    for tm, grp in df[df["player_type"] == "batter"].groupby("team_code"):
+        idxs = grp.index.tolist()
+        for bi, r_idx in enumerate(idxs):
+            slot_i = realistic_order_map[bi % len(realistic_order_map)]
+            df.loc[r_idx, "batting_order_position"] = slot_i
+            # Realistic top-of-order projection/ownership skew
+            if tm in ("T00", "T02"):
+                df.loc[r_idx, "proj_fd_ownership"] = 0.24 if slot_i <= 5 else 0.10
+                df.loc[r_idx, "proj_fd_mean"] = 12.2 - 0.3 * abs(slot_i - 3)
+            else:
+                df.loc[r_idx, "proj_fd_ownership"] = 0.06 if slot_i <= 5 else 0.03
+    df.loc[df["fd_player_id"] == "P_T04", "proj_fd_ownership"] = 0.35
+    df.loc[df["fd_player_id"] == "P_T04", "proj_fd_mean"] = 41.0
+    df.loc[df["fd_player_id"] == "P_T05", "proj_fd_ownership"] = 0.25
+    df.loc[df["fd_player_id"] == "P_T05", "proj_fd_mean"] = 39.0
+
+    prof = load_field_tier_profile("quarter_150")
+    res = generate_mlb_field_fast(df, field_size=15_000, tier="quarter_150", profile=prof, seed=2027)
+    exp = prof.expected_overall_shape_shares()
+
+    assert res.total_entries == 15_000
+    assert res.ownership_mae <= 0.020
+    # Disjoint slot partitioning keeps 4-4 and 4-3-1 aligned to config (no clobbering!)
+    assert abs(res.stack_shape_shares["4-4"] - exp["4-4"]) <= 0.025
+    assert abs(res.stack_shape_shares["4-3-1"] - exp["4-3-1"]) <= 0.025
+    # Chalk concentration produces realistic non-zero duplicates (> 0%)
+    assert res.duplicate_rate > 0.0
+    assert int(res.field_counts.max()) >= 2
+
+    # Verify adjacent 1-5 / wraparound 8-9-1-2 clustering on T00 stacks
+    t00_bats = df[(df["team_code"] == "T00") & (df["player_type"] == "batter")].sort_values("batting_order_position")
+    bo_to_idx = {int(r["batting_order_position"]): int(i) for i, r in t00_bats.iterrows()}
+    top5_set = {bo_to_idx[b] for b in (1, 2, 3, 4, 5)}
+    wrap_set = {bo_to_idx[b] for b in (8, 9, 1, 2, 3)}
+    t00_all = set(bo_to_idx.values())
+    # Count how often a 4-man T00 stack has >= 3 hitters inside 1-5 or wraparound 8-9-1-2-3
+    t00_4stacks = 0
+    clustered_4stacks = 0
+    for row, cnt in zip(res.all_lineups_idx, res.field_counts):
+        t00_in = set(int(x) for x in row[1:]) & t00_all
+        if len(t00_in) == 4:
+            t00_4stacks += int(cnt)
+            if len(t00_in & top5_set) >= 3 or len(t00_in & wrap_set) >= 3:
+                clustered_4stacks += int(cnt)
+    assert t00_4stacks >= 50
+    # Under uniform C(9,4)=126, P(>=3 in 1-5 or >=3 in 8-9-1-2-3) is ~0.58; cluster weighting must push well above 0.72
+    assert (clustered_4stacks / t00_4stacks) >= 0.72
