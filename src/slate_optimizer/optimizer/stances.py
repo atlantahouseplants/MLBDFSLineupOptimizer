@@ -1,10 +1,11 @@
 """Stances (stances_YYYY-MM-DD.csv) and Weather Flags (weather_flags_YYYY-MM-DD.csv) contracts.
 
 Strict CSV contracts (matching the 2026 NFL workflow and docs/2027-upgrade-plan.md):
-  - ``stances_YYYY-MM-DD.csv``: ``Name,MinPct,MaxPct,Reason``
+  - ``stances_YYYY-MM-DD.csv``: ``Name,MinPct,MaxPct,Reason[,Team][,Pos]``
       * ``MaxPct == 0`` -> hard ban enforced at candidate pool generation time.
       * ``MinPct > 0``  -> portfolio exposure floor enforced in selector.
       * ``MaxPct < 1``  -> portfolio exposure cap enforced in selector.
+      * Optional ``Team`` and ``Pos`` columns disambiguate same-name players.
   - ``weather_flags_YYYY-MM-DD.csv``: ``Game,Flag,Reason``
       * ``GREEN``        -> normal play (zero wind/temp double-counting).
       * ``YELLOW_DELAY`` -> protect Starting Pitchers (hard-exclude SPs in that game);
@@ -21,9 +22,28 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from slate_optimizer.ingestion.text_utils import canonicalize_series, canonicalize_string
+from slate_optimizer.ingestion.aliases import CanonicalMap, apply_aliases, load_alias_map
+from slate_optimizer.ingestion.text_utils import (
+    VALID_MLB_TEAMS,
+    canonicalize_series,
+    canonicalize_string,
+    normalize_mlb_team,
+    normalize_mlb_team_series,
+)
 
 VALID_WEATHER_FLAGS = frozenset({"GREEN", "YELLOW_DELAY", "RED_PPD"})
+DEFAULT_ALIASES_PATH = Path(__file__).resolve().parents[3] / "config" / "player_aliases.json"
+
+
+def _resolve_alias_map(alias_map: Optional[CanonicalMap]) -> CanonicalMap:
+    if alias_map is not None:
+        return alias_map
+    if DEFAULT_ALIASES_PATH.exists():
+        try:
+            return load_alias_map(DEFAULT_ALIASES_PATH)
+        except Exception:
+            return {}
+    return {}
 
 
 @dataclass(frozen=True)
@@ -33,6 +53,8 @@ class StanceRule:
     min_pct: float
     max_pct: float
     reason: str = ""
+    team: str = ""
+    pos: str = ""
 
     @property
     def is_ban(self) -> bool:
@@ -61,14 +83,19 @@ def _parse_pct(raw: object, default: float) -> float:
     return val
 
 
-def load_stances_csv(path: Path | str | None) -> List[StanceRule]:
-    """Load ``stances_YYYY-MM-DD.csv`` with schema ``Name,MinPct,MaxPct,Reason``."""
+def load_stances_csv(
+    path: Path | str | None,
+    *,
+    alias_map: Optional[CanonicalMap] = None,
+) -> List[StanceRule]:
+    """Load ``stances_YYYY-MM-DD.csv`` with schema ``Name,MinPct,MaxPct,Reason[,Team][,Pos]``."""
     if path is None:
         return []
     target = Path(path)
     if not target.exists():
         raise FileNotFoundError(f"Stances CSV not found: {target}")
 
+    aliases = _resolve_alias_map(alias_map)
     rules: List[StanceRule] = []
     with open(target, newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
@@ -79,6 +106,8 @@ def load_stances_csv(path: Path | str | None) -> List[StanceRule]:
         min_k = norm_fields.get("minpct") or norm_fields.get("min_pct") or norm_fields.get("min")
         max_k = norm_fields.get("maxpct") or norm_fields.get("max_pct") or norm_fields.get("max")
         reason_k = norm_fields.get("reason") or norm_fields.get("notes")
+        team_k = norm_fields.get("team") or norm_fields.get("team_code") or norm_fields.get("tm")
+        pos_k = norm_fields.get("pos") or norm_fields.get("position") or norm_fields.get("role")
         if not name_k or (not min_k and not max_k):
             raise ValueError(
                 f"Stances CSV {target.name} must contain Name,MinPct,MaxPct,Reason columns "
@@ -91,6 +120,7 @@ def load_stances_csv(path: Path | str | None) -> List[StanceRule]:
             cname = canonicalize_string(raw_name)
             if not cname:
                 continue
+            cname = aliases.get(cname, cname)
             min_p = _parse_pct(row.get(min_k), 0.0) if min_k else 0.0
             max_p = _parse_pct(row.get(max_k), 1.0) if max_k else 1.0
             if min_p > max_p + 1e-9:
@@ -98,6 +128,8 @@ def load_stances_csv(path: Path | str | None) -> List[StanceRule]:
                     f"Stances CSV {target.name} row {row_num} ({raw_name}): MinPct {min_p:.2%} > MaxPct {max_p:.2%}"
                 )
             reason = str(row.get(reason_k, "") or "").strip() if reason_k else ""
+            team_val = normalize_mlb_team(row.get(team_k, "")) if team_k else ""
+            pos_val = str(row.get(pos_k, "") or "").strip().upper() if pos_k else ""
             rules.append(
                 StanceRule(
                     name=raw_name,
@@ -105,14 +137,34 @@ def load_stances_csv(path: Path | str | None) -> List[StanceRule]:
                     min_pct=min_p,
                     max_pct=max_p,
                     reason=reason,
+                    team=team_val,
+                    pos=pos_val,
                 )
             )
     return rules
 
 
+def _pos_matches(row_pos: str, row_rpos: str, row_role: str, rule_pos: str) -> bool:
+    if not rule_pos:
+        return True
+    req_tokens = {t.strip().upper() for t in rule_pos.replace("-", "/").split("/") if t.strip()}
+    if not req_tokens:
+        return True
+    role_l = str(row_role or "").strip().lower()
+    if req_tokens & {"P", "SP", "RP", "PITCHER"}:
+        return role_l == "pitcher"
+    if req_tokens & {"BATTER", "HITTER", "H"}:
+        return role_l != "pitcher"
+    eff = f"{row_pos}/{row_rpos}".upper().replace("-", "/")
+    avail = {t.strip() for t in eff.split("/") if t.strip() and t.strip() not in ("NAN", "NONE")}
+    return bool(avail & req_tokens)
+
+
 def apply_stances_to_dataset(
     dataset: pd.DataFrame,
     stances: Sequence[StanceRule],
+    *,
+    alias_map: Optional[CanonicalMap] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, StanceRule], List[str]]:
     """Apply stance bans/caps/floors to a player dataset.
 
@@ -133,14 +185,43 @@ def apply_stances_to_dataset(
     if not stances:
         return df, {}, []
 
+    aliases = _resolve_alias_map(alias_map)
     cnames = canonicalize_series(df.get("full_name", pd.Series("", index=df.index)))
+    if aliases:
+        cnames = apply_aliases(cnames, aliases)
+    teams_norm = normalize_mlb_team_series(
+        df.get("team_code", df.get("team", pd.Series("", index=df.index)))
+    )
+    roles = df.get("player_type", pd.Series("batter", index=df.index)).fillna("batter").astype(str)
+    pos_col = df.get("position", pd.Series("", index=df.index)).fillna("").astype(str)
+    rpos_col = df.get("roster_position", pd.Series("", index=df.index)).fillna("").astype(str)
+
     matched: Dict[str, StanceRule] = {}
     unmatched: List[str] = []
 
     for rule in stances:
-        hits = df.index[cnames == rule.canonical_name]
+        rule_cname = aliases.get(rule.canonical_name, rule.canonical_name)
+        mask = cnames == rule_cname
+        if rule.team:
+            mask &= teams_norm == normalize_mlb_team(rule.team)
+        hits = list(df.index[mask])
+        if rule.pos and hits:
+            hits = [
+                idx
+                for idx in hits
+                if _pos_matches(
+                    str(pos_col.at[idx]),
+                    str(rpos_col.at[idx]),
+                    str(roles.at[idx]),
+                    rule.pos,
+                )
+            ]
         if len(hits) == 0:
-            unmatched.append(rule.name)
+            label = rule.name
+            if rule.team or rule.pos:
+                extra = "/".join(x for x in (rule.team, rule.pos) if x)
+                label = f"{rule.name} ({extra})"
+            unmatched.append(label)
             continue
         for idx in hits:
             pid = str(df.at[idx, "fd_player_id"])
@@ -161,7 +242,8 @@ def apply_stances_to_dataset(
 
 def _parse_game_teams(game_text: str) -> Tuple[str, ...]:
     cleaned = re.sub(r"\bVS\.?\b", "@", str(game_text or "").strip().upper())
-    tokens = [t.strip() for t in re.split(r"[@/_\-\s]+", cleaned) if t.strip()]
+    tokens = [normalize_mlb_team(t) for t in re.split(r"[@/_\-\s]+", cleaned) if t.strip()]
+    tokens = [t for t in tokens if t]
     return tuple(dict.fromkeys(tokens))
 
 
@@ -220,6 +302,9 @@ def apply_weather_flags_to_dataset(
       - ``YELLOW_DELAY`` -> hard-exclude Starting Pitchers in that game (protect SP IP/QS),
                             hitters stay eligible tagged ``weather_flag="YELLOW_DELAY"``.
       - ``GREEN``        -> no action.
+
+    Raises ``ValueError`` on unknown/unrecognized team codes or partial matchup mismatches
+    (never silently falls back to excluding only 1 of 2 teams).
     """
     df = dataset.copy()
     if "weather_flag" not in df.columns:
@@ -233,21 +318,41 @@ def apply_weather_flags_to_dataset(
     if not flags:
         return df, summary
 
-    teams = df.get("team_code", pd.Series("", index=df.index)).fillna("").astype(str).str.upper().str.strip()
-    opps = df.get("opponent_code", pd.Series("", index=df.index)).fillna("").astype(str).str.upper().str.strip()
+    teams = normalize_mlb_team_series(
+        df.get("team_code", df.get("team", pd.Series("", index=df.index)))
+    )
+    opps = normalize_mlb_team_series(
+        df.get("opponent_code", df.get("opponent", pd.Series("", index=df.index)))
+    )
     roles = df.get("player_type", pd.Series("batter", index=df.index)).fillna("batter").astype(str).str.lower().str.strip()
+    slate_teams = {t for t in teams if t} | {o for o in opps if o}
 
     for rule in flags:
-        tset = set(rule.teams)
+        norm_rule_teams = tuple(dict.fromkeys(normalize_mlb_team(t) for t in rule.teams if normalize_mlb_team(t)))
+        tset = set(norm_rule_teams)
+        if not tset:
+            raise ValueError(f"Weather flag rule {rule.game!r} has no valid team codes.")
+
+        unknown = sorted(t for t in tset if t not in slate_teams and t not in VALID_MLB_TEAMS)
+        if unknown:
+            raise ValueError(
+                f"Weather flag {rule.game!r} contains unrecognized/unmatched team code(s): {unknown}"
+            )
+
         if len(tset) >= 2:
             in_game = teams.isin(tset) & opps.isin(tset)
             if not in_game.any():
-                in_game = teams.isin(tset)
+                # Partial slate match (one or more teams on slate, but not playing each other) is a hard error
+                if (teams.isin(tset) | opps.isin(tset)).any():
+                    raise ValueError(
+                        f"Weather flag {rule.game!r} ({sorted(tset)}) did not match a full slate matchup "
+                        f"(unmatched team/opponent pair; refusing partial-game exclusion)."
+                    )
+                continue
         else:
             in_game = teams.isin(tset) | opps.isin(tset)
-
-        if not in_game.any():
-            continue
+            if not in_game.any():
+                continue
 
         df.loc[in_game, "weather_flag"] = rule.flag
         if rule.reason:
@@ -267,6 +372,7 @@ def apply_weather_flags_to_dataset(
 
 
 __all__ = [
+    "DEFAULT_ALIASES_PATH",
     "StanceRule",
     "VALID_WEATHER_FLAGS",
     "WeatherFlagRule",

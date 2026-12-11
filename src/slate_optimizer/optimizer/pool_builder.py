@@ -87,6 +87,7 @@ def _filter_eligible_pool(
         "cheap_relievers": 0,
         "injury_out": 0,
         "unconfirmed_posted_bench": 0,
+        "non_probable_sp": 0,
         "zero_proj_or_sal": 0,
     }
 
@@ -120,6 +121,13 @@ def _filter_eligible_pool(
         posted_bench = (roles != "pitcher") & (lstat == "POSTED") & (~is_conf)
         counts["unconfirmed_posted_bench"] = int((keep & posted_bench).sum())
         keep &= ~posted_bench
+
+    # Hard-exclude pitchers explicitly tagged NON_PROBABLE_SP by MLB Stats API starter gate
+    if "starter_tag" in df.columns:
+        stag = df["starter_tag"].fillna("").astype(str).str.upper().str.strip()
+        non_prob_sp = (roles == "pitcher") & (stag == "NON_PROBABLE_SP")
+        counts["non_probable_sp"] = int((keep & non_prob_sp).sum())
+        keep &= ~non_prob_sp
 
     # Hard <2.5 IP true-opener exclusion
     if "bpp_innings" in df.columns:

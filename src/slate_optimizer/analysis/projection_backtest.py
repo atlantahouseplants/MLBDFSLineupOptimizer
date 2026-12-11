@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from slate_optimizer.analysis.outcomes import load_actuals_range
+from slate_optimizer.ingestion.text_utils import MLB_TEAM_ALIASES, normalize_mlb_team
 from slate_optimizer.ingestion.vegas import VegasLoader, implied_team_totals
 from slate_optimizer.projection.baseline import (
     ProjectionConfig,
@@ -28,24 +29,14 @@ from slate_optimizer.projection.baseline import (
     load_projection_config,
 )
 
-TEAM_ALIASES = {
-    "TBR": "TB",
-    "CHW": "CWS",
-    "AZ": "ARI",
-    "WAS": "WSH",
-    "SFG": "SF",
-    "SDP": "SD",
-    "KCR": "KC",
-    "OAK": "ATH",
-}
+TEAM_ALIASES = dict(MLB_TEAM_ALIASES)
 
 _DATE_RE = re.compile(r"bpp_batters_(\d{4}-\d{2}-\d{2})\.csv$")
 _NAME_RE = re.compile(r"[^a-z]")
 
 
 def normalize_team(value: object) -> str:
-    code = str(value or "").strip().upper()
-    return TEAM_ALIASES.get(code, code)
+    return normalize_mlb_team(value)
 
 
 def normalize_name(value: object) -> str:

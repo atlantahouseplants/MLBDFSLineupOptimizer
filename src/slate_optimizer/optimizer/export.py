@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from slate_optimizer.ingestion.text_utils import normalize_mlb_team_series
 from .solver import LineupResult
 
 FANDUEL_UPLOAD_COLUMNS = ["P", "C/1B", "2B", "3B", "SS", "OF", "OF", "OF", "UTIL"]
@@ -56,20 +57,26 @@ def _pop_util(rows: List[Dict]) -> Dict:
 
 
 def _start_time_sort_key(row: Dict) -> Optional[float]:
-    """Return numeric start-time ordering key (higher = later start), or None if absent."""
+    """Return numeric start-time ordering key (higher = later start), or None if absent.
+
+    Prefers authoritative ISO-8601 UTC timestamps (``game_start_utc``, then
+    ``game_start_time``) over ET minute-of-day ``game_start_minutes`` so late
+    West Coast / post-midnight UTC transitions sort monotonically.
+    """
+    for col in ("game_start_utc", "game_start_time"):
+        ts = row.get(col)
+        if ts is not None and not pd.isna(ts) and str(ts).strip():
+            try:
+                parsed = pd.to_datetime(ts, utc=True, errors="coerce")
+                if pd.notna(parsed):
+                    return float(parsed.value)
+            except Exception:
+                pass
     mins = row.get("game_start_minutes")
     if mins is not None and not pd.isna(mins):
         try:
             return float(mins)
         except (TypeError, ValueError):
-            pass
-    ts = row.get("game_start_time")
-    if ts is not None and not pd.isna(ts) and str(ts).strip():
-        try:
-            parsed = pd.to_datetime(ts, utc=True, errors="coerce")
-            if pd.notna(parsed):
-                return float(parsed.value)
-        except Exception:
             pass
     return None
 
@@ -455,18 +462,30 @@ def extract_template_player_pool(template_path: Path | str) -> Tuple[pd.DataFram
     pos_s = raw_df.get("Position", pd.Series("", index=raw_df.index)).fillna("").astype(str).str.upper().str.strip()
     rpos_s = raw_df.get("Roster Position", pos_s).fillna(pos_s).astype(str).str.upper().str.strip()
     is_p = (pos_s == "P") | (rpos_s == "P")
+    team_norm = normalize_mlb_team_series(raw_df.get("Team", pd.Series("", index=raw_df.index)))
+    opp_norm = normalize_mlb_team_series(raw_df.get("Opponent", pd.Series("", index=raw_df.index)))
+    full_names = raw_df.get("Nickname", pd.Series("", index=raw_df.index)).astype(str).str.strip()
+    first_names = raw_df.get("First Name", full_names.str.split().str[0].fillna("")).astype(str).str.strip()
+    last_names = raw_df.get("Last Name", full_names.str.split().str[-1].fillna("")).astype(str).str.strip()
+    game_col = raw_df.get("Game", pd.Series("", index=raw_df.index)).astype(str).str.strip()
     out = pd.DataFrame(
         {
             "fd_player_id": raw_df.get("Id", "").astype(str).str.strip(),
-            "full_name": raw_df.get("Nickname", "").astype(str).str.strip(),
+            "full_name": full_names,
+            "first_name": first_names,
+            "last_name": last_names,
             "player_type": ["pitcher" if p else "batter" for p in is_p],
             "position": pos_s,
             "roster_position": rpos_s,
             "salary": pd.to_numeric(raw_df.get("Salary", 0), errors="coerce").fillna(0).astype(int),
             "fd_fppg": pd.to_numeric(raw_df.get("FPPG", 0.0), errors="coerce").fillna(0.0),
-            "fd_game": raw_df.get("Game", "").astype(str).str.strip(),
-            "team_code": raw_df.get("Team", "").astype(str).str.upper().str.strip(),
-            "opponent_code": raw_df.get("Opponent", "").astype(str).str.upper().str.strip(),
+            "fppg": pd.to_numeric(raw_df.get("FPPG", 0.0), errors="coerce").fillna(0.0),
+            "fd_game": game_col,
+            "game": game_col,
+            "team": team_norm,
+            "opponent": opp_norm,
+            "team_code": team_norm,
+            "opponent_code": opp_norm,
             "injury_indicator": raw_df.get("Injury Indicator", "").astype(str).str.upper().str.strip(),
             "probable_pitcher": raw_df.get("Probable Pitcher", "").astype(str).str.strip(),
             "batting_order_position": pd.to_numeric(raw_df.get("Batting Order", pd.NA), errors="coerce"),

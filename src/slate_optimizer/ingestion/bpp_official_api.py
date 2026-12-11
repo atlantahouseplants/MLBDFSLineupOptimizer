@@ -54,6 +54,8 @@ from typing import Optional
 
 import pandas as pd
 
+from .text_utils import MLB_TEAM_ALIASES, normalize_mlb_team
+
 try:
     import requests as _requests
 
@@ -65,19 +67,8 @@ except ImportError:  # pragma: no cover - requests is a hard dep in practice
 _BASE_URL = "https://www.ballparkpal.com/api/v1"
 _MLB_PLAYERS_URL = "https://statsapi.mlb.com/api/v1/sports/1/players"
 
-# BPP teamId→abbreviation comes from /teams. MLB Stats API uses a few different
-# abbreviations than FanDuel/BPP — normalize to the FD-style codes the pipeline
-# already uses (mirrors slate_builder._TEAM_ALIASES).
-_TEAM_ALIASES = {
-    "CHW": "CWS",
-    "WAS": "WSH",
-    "WSN": "WSH",
-    "KCR": "KC",
-    "SDP": "SD",
-    "SFG": "SF",
-    "TBR": "TB",
-    "ANA": "LAA",
-}
+# BPP teamId→abbreviation comes from /teams. Delegate to canonical normalize_mlb_team.
+_TEAM_ALIASES = dict(MLB_TEAM_ALIASES)
 
 _NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 
@@ -248,8 +239,7 @@ def _last_name(full_name: str) -> str:
 
 
 def _normalize_team(abbrev: object) -> str:
-    code = str(abbrev or "").upper().strip()
-    return _TEAM_ALIASES.get(code, code)
+    return normalize_mlb_team(abbrev)
 
 
 # ── Endpoint fetchers ─────────────────────────────────────────────────────────

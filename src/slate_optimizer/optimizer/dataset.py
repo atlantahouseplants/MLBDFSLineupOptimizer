@@ -9,11 +9,13 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from slate_optimizer.ingestion.text_utils import normalize_mlb_team_series
 from slate_optimizer.projection.baseline import team_run_expectation
 
 _TIME_PATTERN = re.compile(r"(\d{1,2}:\d{2}\s*[AP]M)", re.IGNORECASE)
+_BARE_TIME_PATTERN = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 _DATE_PATTERN = re.compile(r"(\d{1,2}/\d{1,2})")
-_EASTERN_TZ = ZoneInfo("US/Eastern")
+_EASTERN_TZ = ZoneInfo("America/New_York")
 
 OPTIMIZER_COLUMNS = [
     "fd_player_id",
@@ -50,6 +52,8 @@ OPTIMIZER_COLUMNS = [
     "season_fppg",
     "recency_factor",
     "game_start_time",
+    "game_start_utc",
+    "game_start_minutes",
     "vegas_game_total",
     "vegas_team_total",
     "vegas_opponent_total",
@@ -174,17 +178,90 @@ def _parse_fd_game_string(value: str, reference_year: int) -> Optional[pd.Timest
     return pd.Timestamp.combine(date_obj, time_obj)
 
 
+def parse_bpp_game_time_to_utc(date_value: object, time_value: object) -> pd.Timestamp:
+    """Parse BallparkPal ``GameDate`` + ``GameTime`` into an authoritative UTC Timestamp.
+
+    BallparkPal omits AM/PM on ``GameTime`` (e.g. ``12:15``, ``1:05``, ``7:05``, ``10:10``).
+    MLB first pitches run ~11:05 AM through ~10:30 PM ET, so bare hours ``1 <= hour < 11``
+    are converted to PM (``hour + 12``) before localizing to ``America/New_York`` -> UTC.
+    """
+    if pd.isna(time_value) or time_value is None:
+        return pd.NaT
+    t_str = str(time_value).strip()
+    if not t_str or t_str.lower() in ("nan", "none", "tbd"):
+        return pd.NaT
+
+    # Already an ISO-8601 UTC / offset timestamp
+    if "T" in t_str or t_str.endswith("Z"):
+        parsed_iso = pd.to_datetime(t_str, errors="coerce", utc=True)
+        if pd.notna(parsed_iso):
+            return parsed_iso
+
+    if pd.isna(date_value) or date_value is None or not str(date_value).strip():
+        return pd.NaT
+
+    d_parsed = pd.to_datetime(date_value, errors="coerce")
+    if pd.isna(d_parsed):
+        return pd.NaT
+    date_obj = d_parsed.date()
+
+    # Check bare AM/PM-less HH:MM (standard BallparkPal GameTime format)
+    bare = _BARE_TIME_PATTERN.match(t_str)
+    if bare:
+        hour = int(bare.group(1))
+        minute = int(bare.group(2))
+        second = int(bare.group(3) or 0)
+        if 1 <= hour < 11:
+            hour += 12
+        if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+            return pd.NaT
+        ts = pd.Timestamp(
+            year=date_obj.year,
+            month=date_obj.month,
+            day=date_obj.day,
+            hour=hour,
+            minute=minute,
+            second=second,
+            tz=_EASTERN_TZ,
+        )
+        return ts.tz_convert("UTC")
+
+    # Explicit AM/PM or other parseable time string
+    ts = pd.to_datetime(f"{date_obj.isoformat()} {t_str}", errors="coerce")
+    if pd.isna(ts):
+        return pd.NaT
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(_EASTERN_TZ)
+    return ts.tz_convert("UTC")
+
+
 def _derive_game_start_times(df: pd.DataFrame) -> pd.Series:
     current_year = datetime.now(_EASTERN_TZ).year
 
     def parse_row(row: pd.Series) -> pd.Timestamp:
-        ts = pd.NaT
+        # 1. Prefer authoritative UTC timestamp (e.g., MLB Stats API gameDate / game_start_utc)
+        for utc_col in ("game_start_utc", "mlb_game_date_utc", "game_start_time"):
+            raw_utc = row.get(utc_col)
+            if pd.notna(raw_utc) and str(raw_utc).strip():
+                txt = str(raw_utc).strip()
+                if "T" in txt or txt.endswith("Z") or "+" in txt:
+                    parsed = pd.to_datetime(txt, errors="coerce", utc=True)
+                    if pd.notna(parsed):
+                        return parsed
+
+        # 2. BallparkPal GameDate + GameTime (with proper AM/PM-less hour + 12 rule)
         date_value = row.get("bpp_game_date")
         time_value = row.get("bpp_game_time")
-        if pd.notna(date_value) and pd.notna(time_value):
-            ts = pd.to_datetime(f"{date_value} {time_value}", errors="coerce")
+        ts = parse_bpp_game_time_to_utc(date_value, time_value)
+
+        # 3. Fallback to FanDuel "NYY@BOS 4/23 7:05PM" string
         if (pd.isna(ts) or ts is None) and pd.notna(row.get("game")):
-            parsed = _parse_fd_game_string(row.get("game"), current_year)
+            ref_year = current_year
+            if pd.notna(date_value):
+                d_val = pd.to_datetime(date_value, errors="coerce")
+                if pd.notna(d_val):
+                    ref_year = int(d_val.year)
+            parsed = _parse_fd_game_string(row.get("game"), ref_year)
             if parsed is not None:
                 ts = pd.Timestamp(parsed)
         if pd.isna(ts) or ts is None:
@@ -197,6 +274,20 @@ def _derive_game_start_times(df: pd.DataFrame) -> pd.Series:
         return ts.tz_convert("UTC")
 
     return df.apply(parse_row, axis=1)
+
+
+def _derive_game_pk(df: pd.DataFrame) -> pd.Series:
+    """Propagate authoritative positive MLB game_pk (treating <= 0 as missing/pd.NA)."""
+    out = pd.Series(pd.NA, index=df.index, dtype="Int64")
+    for col in ("game_pk", "bpp_game_pk"):
+        if col not in df.columns:
+            continue
+        vals = pd.to_numeric(df[col], errors="coerce")
+        valid = vals.notna() & (vals > 0)
+        if valid.any():
+            cand = vals.where(valid).round().astype("Int64")
+            out = out.fillna(cand)
+    return out
 
 
 def build_optimizer_dataset(
@@ -212,12 +303,28 @@ def build_optimizer_dataset(
 
     for col in ("team_code", "opponent_code"):
         if col not in merged.columns:
-            merged[col] = merged.get(col.replace("_code", ""), "").astype(str).str.upper()
+            merged[col] = normalize_mlb_team_series(merged.get(col.replace("_code", ""), pd.Series("", index=merged.index)))
+        else:
+            merged[col] = normalize_mlb_team_series(merged[col])
+
+    # Propagate positive game_pk (from game_pk or bpp_game_pk); never stamp 0.
+    merged["game_pk"] = _derive_game_pk(merged)
 
     if "bpp_team_runs" not in merged.columns or not (
         pd.to_numeric(merged["bpp_team_runs"], errors="coerce") > 0
     ).any():
         merged["bpp_team_runs"] = team_run_expectation(merged)
+
+    start_utc_ts = _derive_game_start_times(merged)
+    merged["game_start_time"] = start_utc_ts
+    merged["game_start_utc"] = start_utc_ts
+    if "game_start_minutes" not in merged.columns or merged["game_start_minutes"].isna().all():
+        et_series = start_utc_ts.dt.tz_convert(_EASTERN_TZ)
+        et_mins = (et_series.dt.hour * 60 + et_series.dt.minute).astype("Float64")
+        if "game_start_minutes" in merged.columns:
+            merged["game_start_minutes"] = pd.to_numeric(merged["game_start_minutes"], errors="coerce").fillna(et_mins)
+        else:
+            merged["game_start_minutes"] = et_mins
 
     derived = pd.DataFrame(index=merged.index)
     derived["stack_key"] = merged["team_code"].fillna("")
@@ -225,7 +332,6 @@ def build_optimizer_dataset(
     derived["stack_priority"] = _assign_stack_priority(merged)
     derived["default_max_exposure"] = _default_max_exposure(merged)
     derived["salary"] = _safe_numeric(merged.get("salary")).fillna(0).astype(int)
-    derived["game_start_time"] = _derive_game_start_times(merged)
     for col, default in {
         "batting_order_position": pd.Series(pd.NA, index=merged.index, dtype="Int64"),
         "order_factor": 1.0,
@@ -246,10 +352,24 @@ def build_optimizer_dataset(
     merged["salary"] = _safe_numeric(merged.get("salary")).fillna(0).astype(int)
 
     missing = [col for col in OPTIMIZER_COLUMNS if col not in merged.columns]
-    _string_defaults = {"team", "opponent", "roster_position"}
+    _string_defaults = {"team", "opponent", "roster_position", "game_start_time", "game_start_utc"}
     if missing:
         defaults = {
-            col: ("" if col.startswith("bpp") or col in _string_defaults else False if col == "ownership_source_covered" else 0)
+            col: (
+                pd.Series(pd.NA, index=merged.index, dtype="Int64")
+                if col == "game_pk"
+                else (
+                    pd.Series(pd.NA, index=merged.index, dtype="Float64")
+                    if col == "game_start_minutes"
+                    else (
+                        ""
+                        if col.startswith("bpp") or col in _string_defaults
+                        else False
+                        if col == "ownership_source_covered"
+                        else 0
+                    )
+                )
+            )
             for col in missing
         }
         merged = pd.concat([merged, pd.DataFrame(defaults, index=merged.index)], axis=1).copy()
@@ -306,10 +426,13 @@ def build_optimizer_dataset(
         dataset["proj_fd_ceiling"],
     )
     dataset["proj_fd_bust_rate"] = dataset["proj_fd_bust_rate"].clip(lower=0.0, upper=1.0)
-    dataset["game_start_time"] = pd.to_datetime(
-        dataset["game_start_time"], errors="coerce", utc=True
-    )
-    dataset["game_start_time"] = dataset["game_start_time"].dt.strftime("%Y-%m-%dT%H:%M:%SZ").fillna("")
+    parsed_utc = pd.to_datetime(dataset["game_start_utc"], errors="coerce", utc=True)
+    if parsed_utc.isna().all():
+        parsed_utc = pd.to_datetime(dataset["game_start_time"], errors="coerce", utc=True)
+    iso_utc = parsed_utc.dt.strftime("%Y-%m-%dT%H:%M:%SZ").fillna("")
+    dataset["game_start_time"] = iso_utc
+    dataset["game_start_utc"] = iso_utc
+    dataset["game_pk"] = _derive_game_pk(dataset)
 
     dataset["is_confirmed_lineup"] = dataset["is_confirmed_lineup"].astype(bool)
     dataset["ownership_source_covered"] = dataset["ownership_source_covered"].fillna(False).astype(bool)
@@ -321,4 +444,4 @@ def build_optimizer_dataset(
     return dataset.reset_index(drop=True)
 
 
-__all__ = ["build_optimizer_dataset", "OPTIMIZER_COLUMNS"]
+__all__ = ["build_optimizer_dataset", "OPTIMIZER_COLUMNS", "parse_bpp_game_time_to_utc"]

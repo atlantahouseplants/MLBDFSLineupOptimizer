@@ -36,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from slate_optimizer.ingestion.text_utils import normalize_mlb_team
 from slate_optimizer.optimizer.export import (
     FANDUEL_UPLOAD_COLUMNS,
     _lineup_to_row,
@@ -127,6 +128,7 @@ def validate_portfolio_csv(
     template_csv: Optional[Path | str] = None,
     stances_csv: Optional[Path | str] = None,
     weather_flags_csv: Optional[Path | str] = None,
+    allow_unmatched_stances: bool = False,
     now_str: Optional[str] = None,
     salary_cap: int = 35_000,
     opener_ip_cutoff: float = 2.5,
@@ -196,9 +198,19 @@ def validate_portfolio_csv(
         return report
 
     pdf["fd_player_id"] = pdf["fd_player_id"].astype(str).str.strip()
+    unmatched_stances: List[str] = []
     if stances_csv is not None:
         stances = load_stances_csv(stances_csv)
-        pdf, matched_stances, _ = apply_stances_to_dataset(pdf, stances)
+        pdf, matched_stances, unmatched_stances = apply_stances_to_dataset(pdf, stances)
+        if unmatched_stances:
+            msg = (
+                f"Unmatched stances rows ({len(unmatched_stances)}): {unmatched_stances}. "
+                "Fix player names/team/pos or pass --allow-unmatched-stances."
+            )
+            if allow_unmatched_stances:
+                report.warnings.append(msg)
+            else:
+                report.hard_violations.append(msg)
     else:
         matched_stances = {}
     if weather_flags_csv is not None:
@@ -294,9 +306,9 @@ def validate_portfolio_csv(
 
         # Team stacking limit (<= 4 hitters/team) & 0 hitters facing own pitcher
         p_rec = recs[0]
-        p_opp = str(p_rec.get("opponent_code", "") or "").upper().strip()
+        p_opp = normalize_mlb_team(p_rec.get("opponent_code", "") or p_rec.get("opponent", ""))
         h_recs = recs[1:]
-        h_teams = [str(r.get("team_code", "") or "").upper().strip() for r in h_recs]
+        h_teams = [normalize_mlb_team(r.get("team_code", "") or r.get("team", "")) for r in h_recs]
         if p_opp and p_opp in h_teams:
             report.hard_violations.append(
                 f"Entry {entry_id}: hitter(s) facing own pitcher {p_rec.get('full_name')} (opp={p_opp})."
@@ -341,6 +353,12 @@ def validate_portfolio_csv(
             if lstat == "POSTED" and role != "pitcher" and not bool(rec.get("is_confirmed_lineup", True)):
                 report.hard_violations.append(
                     f"Entry {entry_id}: unconfirmed/bench batter on POSTED team ({rec.get('full_name')})."
+                )
+
+            stag = str(rec.get("starter_tag", "") or "").upper().strip()
+            if role == "pitcher" and stag == "NON_PROBABLE_SP":
+                report.hard_violations.append(
+                    f"Entry {entry_id}: NON_PROBABLE_SP pitcher included ({rec.get('full_name')})."
                 )
 
             if bool(rec.get("stance_banned", False)):
@@ -401,16 +419,30 @@ def validate_portfolio_csv(
                                 )
                                 break
 
-    # Check stance max exposure caps across the full book
+    # Check stance bans, max exposure caps, and min exposure floors across the full book
     if report.total_entry_rows > 0 and matched_stances:
+        tol = (1.0 / max(1, report.total_entry_rows)) + 1e-6
         for pid, rule in matched_stances.items():
             real_exp = player_usage.get(pid, 0) / float(report.total_entry_rows)
             if rule.is_ban and player_usage.get(pid, 0) > 0:
                 report.hard_violations.append(f"Stance BAN violated for {rule.name}: {real_exp:.1%} exposure.")
-            elif real_exp > rule.max_pct + (1.0 / max(1, report.total_entry_rows)) + 1e-6:
+            elif real_exp > rule.max_pct + tol:
                 report.hard_violations.append(
                     f"Stance MaxPct violated for {rule.name}: {real_exp:.1%} > {rule.max_pct:.1%}."
                 )
+            if (not rule.is_ban) and rule.min_pct > 0.0:
+                rec_m = pmap.get(pid, {})
+                w_excl = bool(rec_m.get("weather_excluded", False)) or str(rec_m.get("weather_flag", "GREEN")).upper() == "RED_PPD"
+                inj_m = str(rec_m.get("injury_indicator", "") or "").upper().strip()
+                is_inactive = (
+                    w_excl
+                    or inj_m in {"O", "OUT", "IL", "IL10", "IL15", "IL60", "SUSP", "NA", "DTD_OUT"}
+                    or str(rec_m.get("starter_tag", "") or "").upper().strip() in {"BENCH_EXCLUDED", "NON_PROBABLE_SP"}
+                )
+                if not is_inactive and real_exp + tol < rule.min_pct:
+                    report.hard_violations.append(
+                        f"Stance MinPct floor violated for {rule.name}: {real_exp:.1%} < {rule.min_pct:.1%}."
+                    )
 
     if short_leash_used:
         report.warnings.append(f"Short-leash starter(s) (<{short_leash_ip_cutoff} IP) used: {sorted(short_leash_used)}")
@@ -436,6 +468,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--players-csv", type=Path, default=None, help="Optional player pool CSV with full metadata.")
     ap.add_argument("--template-csv", type=Path, default=None, help="Optional source FanDuel template for exact integrity check.")
     ap.add_argument("--stances", type=Path, default=None, help="Optional stances_YYYY-MM-DD.csv.")
+    ap.add_argument("--allow-unmatched-stances", action="store_true", help="Warn instead of failing on unmatched stances rows.")
     ap.add_argument("--weather-flags", type=Path, default=None, help="Optional weather_flags_YYYY-MM-DD.csv.")
     ap.add_argument("--now", default=None, help="Optional lock cutoff timestamp (ISO-8601 or HH:MM ET) for post-lock QC.")
     ap.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -448,6 +481,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         template_csv=args.template_csv,
         stances_csv=args.stances,
         weather_flags_csv=args.weather_flags,
+        allow_unmatched_stances=args.allow_unmatched_stances,
         now_str=args.now,
     )
 

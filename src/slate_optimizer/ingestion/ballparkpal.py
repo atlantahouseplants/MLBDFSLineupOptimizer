@@ -108,3 +108,50 @@ class BallparkPalLoader:
         games = _standardize_dataframe(pd.read_excel(paths.games))
         teams = _standardize_dataframe(pd.read_excel(paths.teams))
         return BallparkPalBundle(batters=batters, pitchers=pitchers, games=games, teams=teams)
+
+    def load_date_pinned_bundle(self, slate_date: str) -> BallparkPalBundle:
+        """Load strictly date-pinned BallparkPal CSVs (or date-pinned Excels) for ``slate_date``.
+
+        Never falls back to newest ``st_mtime`` Excel files so stale exports from a
+        prior day can never silently contaminate a live slate run.
+        """
+        ds = str(slate_date).strip()
+        if not ds:
+            raise ValueError("slate_date must be a non-empty YYYY-MM-DD string.")
+
+        csv_paths = {
+            key: self.source_dir / f"bpp_{key}_{ds}.csv"
+            for key in ("batters", "pitchers", "games", "teams")
+        }
+        if csv_paths["batters"].exists() and csv_paths["pitchers"].exists():
+            batters = _standardize_dataframe(pd.read_csv(csv_paths["batters"]))
+            pitchers = _standardize_dataframe(pd.read_csv(csv_paths["pitchers"]))
+            games = (
+                _standardize_dataframe(pd.read_csv(csv_paths["games"]))
+                if csv_paths["games"].exists()
+                else pd.DataFrame()
+            )
+            teams = (
+                _standardize_dataframe(pd.read_csv(csv_paths["teams"]))
+                if csv_paths["teams"].exists()
+                else pd.DataFrame()
+            )
+            return BallparkPalBundle(batters=batters, pitchers=pitchers, games=games, teams=teams)
+
+        # Fallback only to Excel files whose filename explicitly carries slate_date
+        pinned_xlsx: Dict[str, Path] = {}
+        missing_keys: list[str] = []
+        for key, stem in _BPP_FILE_STEMS.items():
+            matches = sorted(self.source_dir.glob(f"{stem}*{ds}*.xlsx"))
+            if matches:
+                pinned_xlsx[key] = matches[-1]
+            else:
+                missing_keys.append(f"bpp_{key}_{ds}.csv / {stem}*{ds}*.xlsx")
+
+        if missing_keys:
+            raise FileNotFoundError(
+                f"Date-pinned BallparkPal files for {ds} not found in {self.source_dir} "
+                f"(refusing newest-mtime fallback). Missing: {', '.join(missing_keys)}"
+            )
+
+        return self.load_bundle(overrides=pinned_xlsx)

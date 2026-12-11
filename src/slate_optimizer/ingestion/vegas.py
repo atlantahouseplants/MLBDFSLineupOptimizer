@@ -7,6 +7,8 @@ from typing import Dict, Tuple
 
 import pandas as pd
 
+from .text_utils import normalize_mlb_team
+
 _REQUIRED_COLUMNS = {"game", "total", "home_ml", "away_ml"}
 _COLUMN_NORMALIZE = {
     "game": "game",
@@ -68,7 +70,7 @@ def _parse_game(value: str) -> Tuple[str, str]:
     if not isinstance(value, str) or "@" not in value:
         return "", ""
     away, home = value.split("@", 1)
-    return away.strip().upper(), home.strip().upper()
+    return normalize_mlb_team(away), normalize_mlb_team(home)
 
 
 def _standardize_columns(df: pd.DataFrame) -> pd.DataFrame:

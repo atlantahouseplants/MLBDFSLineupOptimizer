@@ -21,22 +21,15 @@ from typing import Iterable, List, Optional, Set
 
 import pandas as pd
 
+from .text_utils import MLB_TEAM_ALIASES, normalize_mlb_team
+
 MLB_POSITIONS = {"P", "C", "1B", "2B", "3B", "SS", "OF", "UTIL"}
 OTHER_SPORT_POSITIONS = {
     "NFL": {"QB", "RB", "WR", "TE", "K", "D", "DEF", "DST", "FLEX", "MVP"},
     "NBA": {"PG", "SG", "SF", "PF"},
     "NHL": {"W", "G", "LW", "RW"},
 }
-TEAM_ALIASES = {
-    "TBR": "TB",
-    "CHW": "CWS",
-    "AZ": "ARI",
-    "WAS": "WSH",
-    "SFG": "SF",
-    "SDP": "SD",
-    "KCR": "KC",
-    "OAK": "ATH",
-}
+TEAM_ALIASES = dict(MLB_TEAM_ALIASES)
 SALARY_CAP = 35_000
 VEGAS_TOTAL_RANGE = (5.5, 15.0)
 
@@ -46,8 +39,7 @@ _FILENAME_DATE = re.compile(r"(20\d{2})\D{1,6}?(\d{2})\D{1,6}?(\d{2})(?!\d)")
 
 
 def normalize_team_code(value: object) -> str:
-    code = str(value or "").strip().upper()
-    return TEAM_ALIASES.get(code, code)
+    return normalize_mlb_team(value)
 
 
 @dataclass

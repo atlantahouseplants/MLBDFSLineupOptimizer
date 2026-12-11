@@ -16,7 +16,10 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from slate_optimizer.ingestion.text_utils import canonicalize_series
+from slate_optimizer.ingestion.text_utils import (
+    canonicalize_series,
+    normalize_mlb_team_series,
+)
 from slate_optimizer.projection.ownership_model import estimate_structural_ownership
 
 _ID_CANDIDATES = (
@@ -154,7 +157,7 @@ def import_vendor_ownership(
     v["vid"] = raw[id_col].astype(str).str.strip() if id_col else ""
     v["vname_raw"] = raw[name_col].astype(str).str.strip() if name_col else ""
     v["vcname"] = canonicalize_series(v["vname_raw"]) if name_col else ""
-    v["vteam"] = raw[team_col].fillna("").astype(str).str.upper().str.strip() if team_col else ""
+    v["vteam"] = normalize_mlb_team_series(raw[team_col]) if team_col else ""
     if pos_col:
         v["vrole"] = raw[pos_col].fillna("").astype(str).str.upper().str.strip().map(
             lambda p: "pitcher" if p in ("P", "SP", "RP") else "batter"
@@ -191,12 +194,8 @@ def import_vendor_ownership(
     meta = players_df.drop_duplicates("fd_player_id").copy()
     meta["fd_player_id"] = meta["fd_player_id"].astype(str).str.strip()
     meta["_cname"] = canonicalize_series(meta.get("full_name", pd.Series("", index=meta.index)))
-    meta["_team"] = (
+    meta["_team"] = normalize_mlb_team_series(
         meta.get("team_code", meta.get("team", pd.Series("", index=meta.index)))
-        .fillna("")
-        .astype(str)
-        .str.upper()
-        .str.strip()
     )
     meta["_role"] = (
         meta.get("player_type", pd.Series("batter", index=meta.index))

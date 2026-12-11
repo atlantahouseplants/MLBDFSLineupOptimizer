@@ -1,6 +1,7 @@
 """Utilities to build combined slate datasets from BallparkPal + FanDuel."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, Tuple
 
@@ -8,26 +9,28 @@ import pandas as pd
 
 from .aliases import CanonicalMap, apply_aliases
 from .ballparkpal import BallparkPalBundle
-from .text_utils import canonicalize_series
+from .text_utils import MLB_TEAM_ALIASES, canonicalize_series, normalize_mlb_team_series
 
 
-_TEAM_ALIASES: dict[str, str] = {
-    "CHW": "CWS",
-    "WAS": "WSH",
-    "WSN": "WSH",
-    "KCR": "KC",
-    "SDP": "SD",
-    "SFG": "SF",
-    "TBR": "TB",
-    "ANA": "LAA",
-    "FLA": "MIA",
-    "MON": "WSH",
-}
+_TEAM_ALIASES: dict[str, str] = dict(MLB_TEAM_ALIASES)
+
+_FIRST_AGG_ID_COLS: frozenset[str] = frozenset(
+    {
+        "game_pk",
+        "bpp_game_pk",
+        "player_id",
+        "bpp_player_id",
+        "mlb_id",
+        "team_id",
+        "opponent_id",
+        "batting_position",
+        "batting_order_position",
+    }
+)
 
 
 def _normalize_team(series: pd.Series) -> pd.Series:
-    cleaned = series.fillna("").astype(str).str.upper().str.strip()
-    return cleaned.map(lambda t: _TEAM_ALIASES.get(t, t))
+    return normalize_mlb_team_series(series)
 
 
 def _prepare_fanduel_players(
@@ -51,8 +54,8 @@ def _prepare_fanduel_players(
         last_names = pd.Series(["" for _ in range(len(prepared))])
     prepared["canonical_last_name"] = canonicalize_series(last_names)
 
-    prepared["team_code"] = _normalize_team(prepared.get("team", ""))
-    prepared["opponent_code"] = _normalize_team(prepared.get("opponent", ""))
+    prepared["team_code"] = _normalize_team(prepared.get("team", pd.Series("", index=prepared.index)))
+    prepared["opponent_code"] = _normalize_team(prepared.get("opponent", pd.Series("", index=prepared.index)))
     prepared["player_type"] = prepared["position"].apply(
         lambda pos: "pitcher" if str(pos).upper() == "P" else "batter"
     )
@@ -88,8 +91,8 @@ def _prepare_ballparkpal_table(
     else:
         prepared["canonical_last_name"] = canonicalize_series(pd.Series(["" for _ in range(len(prepared))]))
 
-    prepared["team_code"] = _normalize_team(prepared.get("team", ""))
-    prepared["opponent_code"] = _normalize_team(prepared.get("opponent", ""))
+    prepared["team_code"] = _normalize_team(prepared.get("team", pd.Series("", index=prepared.index)))
+    prepared["opponent_code"] = _normalize_team(prepared.get("opponent", pd.Series("", index=prepared.index)))
 
     prepared = _attach_team_meta(prepared, teams_df)
     prepared = _attach_game_meta(prepared, games_df)
@@ -138,6 +141,108 @@ def _prefix_except(df: pd.DataFrame, prefix: str, exclude: Iterable[str]) -> pd.
     return df.rename(columns=rename_map)
 
 
+def _is_id_column(col: str) -> bool:
+    low = str(col).strip().lower()
+    return low in _FIRST_AGG_ID_COLS or low.endswith("_id") or low.endswith("_pk")
+
+
+def _filter_bpp_to_active_slate(
+    bpp_df: pd.DataFrame,
+    fd_prepared: pd.DataFrame,
+) -> pd.DataFrame:
+    """Filter BallparkPal rows to active FanDuel slate matchups/window before collapsing.
+
+    Prevents a doubleheader or off-slate game from being blended into the active
+    FanDuel slate row during ``_collapse_duplicate_player_rows``.
+    """
+    if bpp_df.empty or fd_prepared.empty:
+        return bpp_df
+    if "team_code" not in bpp_df.columns or "team_code" not in fd_prepared.columns:
+        return bpp_df
+
+    df = bpp_df.copy()
+    active_teams = {t for t in fd_prepared["team_code"].astype(str) if t}
+    active_matchups = {
+        frozenset((t, o))
+        for t, o in zip(
+            fd_prepared["team_code"].astype(str),
+            fd_prepared.get("opponent_code", pd.Series("", index=fd_prepared.index)).astype(str),
+        )
+        if t and o and t != o
+    }
+
+    if active_matchups and "opponent_code" in df.columns:
+        has_opp = df["opponent_code"].astype(str).str.len() > 0
+        matchup_ok = [
+            (not h) or (frozenset((t, o)) in active_matchups)
+            for h, t, o in zip(has_opp, df["team_code"].astype(str), df["opponent_code"].astype(str))
+        ]
+        team_ok = df["team_code"].astype(str).isin(active_teams)
+        mask = pd.Series(matchup_ok, index=df.index) & team_ok
+        if mask.any():
+            df = df[mask].copy()
+    elif active_teams:
+        mask = df["team_code"].astype(str).isin(active_teams)
+        if mask.any():
+            df = df[mask].copy()
+
+    # Doubleheader game-window disambiguation when FD carries game start times
+    if (
+        "game" in fd_prepared.columns
+        and "game_time" in df.columns
+        and "game_pk" in df.columns
+        and df.duplicated(["canonical_name", "team_code"], keep=False).any()
+    ):
+        fd_time_re = re.compile(r"(\d{1,2}):(\d{2})\s*([AP]M)", re.IGNORECASE)
+        bpp_time_re = re.compile(r"^(\d{1,2}):(\d{2})(?:\s*([AP]M))?", re.IGNORECASE)
+
+        def _fd_min(val: object) -> float | None:
+            m = fd_time_re.search(str(val or ""))
+            if not m:
+                return None
+            h, mn, ap = int(m.group(1)), int(m.group(2)), m.group(3).upper()
+            if ap == "PM" and h != 12:
+                h += 12
+            elif ap == "AM" and h == 12:
+                h = 0
+            return float(h * 60 + mn)
+
+        def _bpp_min(val: object) -> float | None:
+            m = bpp_time_re.match(str(val or "").strip())
+            if not m:
+                return None
+            h, mn = int(m.group(1)), int(m.group(2))
+            ap = (m.group(3) or "").upper()
+            if ap == "PM" and h != 12:
+                h += 12
+            elif ap == "AM" and h == 12:
+                h = 0
+            elif not ap and 1 <= h < 11:
+                h += 12
+            return float(h * 60 + mn)
+
+        fd_team_min: Dict[str, float] = {}
+        for tm, gstr in zip(fd_prepared["team_code"].astype(str), fd_prepared["game"]):
+            if tm and tm not in fd_team_min:
+                fm = _fd_min(gstr)
+                if fm is not None:
+                    fd_team_min[tm] = fm
+        if fd_team_min:
+            df["_bpp_min"] = df["game_time"].map(_bpp_min)
+            df["_fd_min"] = df["team_code"].astype(str).map(fd_team_min)
+            df["_delta_min"] = (df["_bpp_min"] - df["_fd_min"]).abs()
+            keep_idx = []
+            for _, grp in df.groupby(["canonical_name", "team_code"], sort=False, dropna=False):
+                if len(grp) > 1 and grp["_delta_min"].notna().any():
+                    min_d = float(grp["_delta_min"].min())
+                    keep_idx.extend(grp[grp["_delta_min"] <= min_d + 1e-6].index.tolist())
+                else:
+                    keep_idx.extend(grp.index.tolist())
+            df = df.loc[keep_idx].drop(columns=["_bpp_min", "_fd_min", "_delta_min"]).copy()
+
+    return df
+
+
 def _collapse_duplicate_player_rows(df: pd.DataFrame) -> pd.DataFrame:
     """Collapse duplicate BallparkPal rows before merging into FanDuel players."""
     keys = ["canonical_name", "team_code"]
@@ -150,7 +255,9 @@ def _collapse_duplicate_player_rows(df: pd.DataFrame) -> pd.DataFrame:
     for col in df.columns:
         if col in keys:
             continue
-        if pd.api.types.is_bool_dtype(df[col]):
+        if _is_id_column(col):
+            agg_map[col] = "first"
+        elif pd.api.types.is_bool_dtype(df[col]):
             agg_map[col] = "max"
         elif pd.api.types.is_numeric_dtype(df[col]):
             agg_map[col] = "mean"
@@ -270,6 +377,8 @@ def build_player_dataset(
     bpp_pitchers = _prepare_ballparkpal_table(
         bundle.pitchers, bundle.teams, bundle.games, alias_map=alias_map
     )
+    bpp_hitters = _filter_bpp_to_active_slate(bpp_hitters, fd_prepared)
+    bpp_pitchers = _filter_bpp_to_active_slate(bpp_pitchers, fd_prepared)
     bpp_hitters = _collapse_duplicate_player_rows(bpp_hitters)
     bpp_pitchers = _collapse_duplicate_player_rows(bpp_pitchers)
 

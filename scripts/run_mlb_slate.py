@@ -18,8 +18,10 @@ import json
 import sys
 import time
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -31,15 +33,23 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from portfolio_qc_mlb import validate_portfolio_csv
+from slate_optimizer.ingestion.aliases import load_alias_map
 from slate_optimizer.ingestion.ballparkpal import BallparkPalLoader
 from slate_optimizer.ingestion.fanduel import FanduelCSVLoader
+from slate_optimizer.ingestion.mlb_lineups_api import (
+    MLBGameLineupState,
+    apply_three_state_starter_gate,
+    fetch_mlb_slate_lineup_states,
+)
 from slate_optimizer.ingestion.mlb_props_api import (
     apply_mlb_props_blend,
     fetch_mlb_props_frame,
     load_mlb_props_csv,
 )
 from slate_optimizer.ingestion.ownership_vendor import import_vendor_ownership
+from slate_optimizer.ingestion.preflight import run_preflight
 from slate_optimizer.ingestion.slate_builder import build_player_dataset
+from slate_optimizer.ingestion.vegas import VegasLoader
 from slate_optimizer.optimizer.dataset import build_optimizer_dataset
 from slate_optimizer.optimizer.export import (
     FANDUEL_UPLOAD_COLUMNS,
@@ -63,7 +73,11 @@ from slate_optimizer.optimizer.stances import (
     load_stances_csv,
     load_weather_flags_csv,
 )
-from slate_optimizer.projection.baseline import compute_baseline_projections, load_projection_config
+from slate_optimizer.projection.baseline import (
+    ProjectionConfig,
+    compute_baseline_projections,
+    load_projection_config,
+)
 from slate_optimizer.simulation.field_generator_fast import generate_mlb_field_fast
 from slate_optimizer.simulation.gpu_kernel import build_mlb_game_specs, run_mlb_ensemble_gpu
 from slate_optimizer.simulation.joint_selector import (
@@ -151,23 +165,113 @@ def _ingest_template_dry_run_pool(template_path: Path) -> Tuple[pd.DataFrame, Di
 
 def _ingest_live_bpp_slate(
     bpp_dir: Path,
+    slate_date: str,
     fanduel_csv: Optional[Path],
     template_path: Optional[Path],
-) -> Tuple[pd.DataFrame, Dict[str, str]]:
-    bundle = BallparkPalLoader(bpp_dir).load_bundle()
+    *,
+    vegas_csv: Optional[Path] = None,
+    skip_live_lineups: bool = False,
+    skip_preflight: bool = False,
+    lineup_states: Optional[Sequence[MLBGameLineupState]] = None,
+) -> Tuple[pd.DataFrame, Dict[str, str], Dict[str, object]]:
+    """Ingest a live BallparkPal slate with date-pinned loading, Vegas, preflight, and starter gate."""
+    bundle = BallparkPalLoader(bpp_dir).load_date_pinned_bundle(slate_date)
     id_to_token: Dict[str, str] = {}
+    fd_source_path: Optional[Path] = None
     if fanduel_csv is not None:
-        fd_players = FanduelCSVLoader(fanduel_csv).load().players
+        fd_source_path = Path(fanduel_csv)
+        fd_players = FanduelCSVLoader(fd_source_path).load().players
+        if template_path is not None:
+            _, id_to_token = extract_template_player_pool(template_path)
     elif template_path is not None:
+        fd_source_path = Path(template_path)
         fd_players, id_to_token = extract_template_player_pool(template_path)
     else:
         raise ValueError("Provide --fanduel or --template alongside --bpp-dir.")
 
-    combined, _ = build_player_dataset(bundle, fd_players)
-    projs = compute_baseline_projections(combined, config=load_projection_config())
-    dataset = build_optimizer_dataset(combined, projs)
-    dataset["proj_market_anchored"] = dataset["proj_fd_mean"]
-    return dataset, id_to_token
+    # Load date-pinned vegas_lines_<date>.csv when present
+    vegas_path: Optional[Path] = None
+    if vegas_csv is not None:
+        vegas_path = Path(vegas_csv)
+    else:
+        auto_vegas = Path(bpp_dir) / f"vegas_lines_{slate_date}.csv"
+        if auto_vegas.exists():
+            vegas_path = auto_vegas
+    vegas_lines = VegasLoader(vegas_path).load() if vegas_path is not None and vegas_path.exists() else None
+
+    # Enforce hard preflight gate before building projections/lineups
+    preflight_report = run_preflight(
+        fd_players,
+        fd_path=fd_source_path,
+        bpp_games=bundle.games if not bundle.games.empty else None,
+        vegas_games=vegas_lines.games if vegas_lines is not None else None,
+        expected_date=slate_date,
+    )
+    if not skip_preflight:
+        preflight_report.raise_if_blocking()
+
+    alias_path = REPO_ROOT / "config" / "player_aliases.json"
+    alias_map = load_alias_map(alias_path) if alias_path.exists() else None
+
+    combined, merge_diag = build_player_dataset(bundle, fd_players, alias_map=alias_map)
+
+    if vegas_lines is not None and not vegas_lines.team_totals.empty:
+        vegas_totals = vegas_lines.team_totals.drop_duplicates(
+            subset=["team_code", "opponent_code"]
+        )
+        combined = combined.merge(
+            vegas_totals,
+            on=["team_code", "opponent_code"],
+            how="left",
+        )
+
+    # Keep Regimes 1-2 (raw BPP) cleanly separated from Regimes 3-4 (calibrated market-anchored)
+    raw_projs = compute_baseline_projections(combined, config=ProjectionConfig.raw_bpp())
+    mkt_projs = compute_baseline_projections(combined, config=load_projection_config())
+
+    dataset = build_optimizer_dataset(combined, raw_projs)
+    dataset["proj_raw_bpp"] = dataset["proj_fd_mean"].astype(float)
+    mkt_map = mkt_projs.set_index("fd_player_id")["proj_fd_mean"].to_dict()
+    dataset["proj_market_anchored"] = (
+        dataset["fd_player_id"].astype(str).map(mkt_map).fillna(dataset["proj_fd_mean"]).astype(float)
+    )
+
+    # Live MLB Stats API 3-state confirmed-lineup starter gate (doubleheader-safe)
+    lineup_gate_summary: Dict[str, object] = {"status": "skipped"}
+    states: Sequence[MLBGameLineupState] = []
+    if lineup_states is not None:
+        states = list(lineup_states)
+        lineup_gate_summary = {"status": "injected", "games": len(states)}
+    elif not skip_live_lineups:
+        allowed_pks: Optional[List[int]] = None
+        if "game_pk" in dataset.columns:
+            pks = pd.to_numeric(dataset["game_pk"], errors="coerce").dropna()
+            pks = pks[pks > 0]
+            if not pks.empty:
+                allowed_pks = sorted({int(x) for x in pks.tolist()})
+        try:
+            states = fetch_mlb_slate_lineup_states(
+                game_date=date.fromisoformat(slate_date),
+                allowed_game_pks=allowed_pks,
+            )
+            lineup_gate_summary = {"status": "live_fetched", "games": len(states)}
+        except Exception as exc:
+            warnings.warn(f"Live MLB Stats API lineup fetch failed ({exc}); proceeding without live starter gate.", stacklevel=2)
+            lineup_gate_summary = {"status": f"error: {exc}", "games": 0}
+
+    if states:
+        dataset, gate_counts = apply_three_state_starter_gate(dataset, states)
+        lineup_gate_summary["counts"] = gate_counts
+
+    ingest_meta: Dict[str, object] = {
+        "vegas_csv": str(vegas_path.resolve()) if vegas_path is not None else None,
+        "vegas_games": int(len(vegas_lines.games)) if vegas_lines is not None else 0,
+        "preflight_ok": preflight_report.ok,
+        "preflight_warnings": [i.message for i in preflight_report.warnings],
+        "merge_diagnostics": merge_diag.as_dict(),
+        "lineup_gate": lineup_gate_summary,
+    }
+    return dataset, id_to_token, ingest_meta
 
 
 def run_canonical_mlb_slate(
@@ -177,11 +281,16 @@ def run_canonical_mlb_slate(
     backtest_date: Optional[str] = None,
     bpp_dir: Optional[Path] = None,
     fanduel_csv: Optional[Path] = None,
+    vegas_csv: Optional[Path] = None,
     props_csv: Optional[Path] = None,
     fetch_live_props: bool = False,
     vendor_own_csv: Optional[Path] = None,
     stances_csv: Optional[Path] = None,
+    allow_unmatched_stances: bool = False,
     weather_flags_csv: Optional[Path] = None,
+    skip_live_lineups: bool = False,
+    skip_preflight: bool = False,
+    lineup_states: Optional[Sequence[MLBGameLineupState]] = None,
     pool_size: Optional[int] = None,
     field_size: int = 50_000,
     total_draws: int = 50_000,
@@ -201,13 +310,23 @@ def run_canonical_mlb_slate(
 
     # 1. INGEST
     id_to_token: Dict[str, str] = {}
+    ingest_meta: Dict[str, object] = {}
     if backtest_date is not None:
         players_df = _ingest_backtest_slate(backtest_date)
         source_mode = f"backtest:{backtest_date}"
         if template_path is not None:
             _, id_to_token = extract_template_player_pool(template_path)
     elif bpp_dir is not None:
-        players_df, id_to_token = _ingest_live_bpp_slate(bpp_dir, fanduel_csv, template_path)
+        players_df, id_to_token, ingest_meta = _ingest_live_bpp_slate(
+            bpp_dir,
+            slate_date,
+            fanduel_csv,
+            template_path,
+            vegas_csv=vegas_csv,
+            skip_live_lineups=skip_live_lineups,
+            skip_preflight=skip_preflight,
+            lineup_states=lineup_states,
+        )
         source_mode = f"live_bpp:{bpp_dir.name}"
     elif template_path is not None:
         players_df, id_to_token = _ingest_template_dry_run_pool(template_path)
@@ -237,6 +356,11 @@ def run_canonical_mlb_slate(
     # Stances (stances_YYYY-MM-DD.csv) and Weather Flags (weather_flags_YYYY-MM-DD.csv)
     stances = load_stances_csv(stances_csv) if stances_csv is not None else []
     players_df, matched_stances, unmatched_stances = apply_stances_to_dataset(players_df, stances)
+    if unmatched_stances and not allow_unmatched_stances:
+        raise ValueError(
+            f"Unmatched stances rows ({len(unmatched_stances)}): {unmatched_stances}. "
+            "Fix player names/team/pos or pass --allow-unmatched-stances to override."
+        )
     wflags = load_weather_flags_csv(weather_flags_csv) if weather_flags_csv is not None else []
     players_df, weather_summary = apply_weather_flags_to_dataset(players_df, wflags)
 
@@ -554,12 +678,16 @@ def run_canonical_mlb_slate(
         template_csv=template_path,
         stances_csv=stances_csv,
         weather_flags_csv=weather_flags_csv,
+        allow_unmatched_stances=allow_unmatched_stances,
     )
 
     total_wall_s = time.perf_counter() - t_start
+    resolved_template = str(Path(template_path).resolve()) if template_path is not None else None
     run_summary = {
         "slate_date": slate_date,
         "source_mode": source_mode,
+        "template_csv": resolved_template,
+        "ingest": ingest_meta,
         "n_games": n_games,
         "slate_profile": profile.name,
         "ownership_source": own_res.source_name,
@@ -594,6 +722,7 @@ def run_canonical_mlb_slate(
             "upload_csv": str(upload_path),
             "grading_csv": str(grading_path),
             "players_csv": str(players_out_path),
+            "template_csv": resolved_template,
             "filled_entries": filled_n,
             "total_entry_rows": total_entry_rows,
         },
@@ -623,11 +752,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--backtest-date", default=None, help="Replay a real-salary 2026 backtest date (YYYY-MM-DD).")
     ap.add_argument("--bpp-dir", type=Path, default=None, help="Directory with BallparkPal exports.")
     ap.add_argument("--fanduel", type=Path, default=None, help="Optional separate FanDuel players-list CSV.")
+    ap.add_argument("--vegas-csv", type=Path, default=None, help="Optional Vegas lines CSV (defaults to bpp_dir/vegas_lines_<date>.csv).")
     ap.add_argument("--props-csv", type=Path, default=None, help="Optional saved MLB sportsbook props CSV.")
     ap.add_argument("--fetch-live-props", action="store_true", help="Fetch live props from fanduelapi.com/props/mlb.")
     ap.add_argument("--vendor-own", type=Path, default=None, help="Optional vendor projected-ownership CSV.")
     ap.add_argument("--stances", type=Path, default=None, help="Optional stances_YYYY-MM-DD.csv.")
+    ap.add_argument("--allow-unmatched-stances", action="store_true", help="Allow unmatched stances rows without failing.")
     ap.add_argument("--weather-flags", type=Path, default=None, help="Optional weather_flags_YYYY-MM-DD.csv.")
+    ap.add_argument("--skip-live-lineups", action="store_true", help="Skip live MLB Stats API lineup fetch (for offline/deterministic runs).")
+    ap.add_argument("--skip-preflight", action="store_true", help="Bypass blocking preflight errors (debugging only).")
     ap.add_argument("--pool-size", type=int, default=None, help="Candidate pool size override.")
     ap.add_argument("--field-size", type=int, default=50_000, help="Simulated field size (50000 or 100000).")
     ap.add_argument("--draws", type=int, default=50_000, help="4-regime GPU ensemble draws (50000 or 100000).")
@@ -639,27 +772,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=2027)
     args = ap.parse_args(argv)
 
-    summary = run_canonical_mlb_slate(
-        slate_date=args.date,
-        template_path=args.template,
-        backtest_date=args.backtest_date,
-        bpp_dir=args.bpp_dir,
-        fanduel_csv=args.fanduel,
-        props_csv=args.props_csv,
-        fetch_live_props=args.fetch_live_props,
-        vendor_own_csv=args.vendor_own,
-        stances_csv=args.stances,
-        weather_flags_csv=args.weather_flags,
-        pool_size=args.pool_size,
-        field_size=args.field_size,
-        total_draws=args.draws,
-        oos_draws=args.oos_draws,
-        b_mult_override=args.b_mult,
-        device=args.device,
-        out_dir=args.out_dir,
-        export_dir=args.export_dir,
-        seed=args.seed,
-    )
+    try:
+        summary = run_canonical_mlb_slate(
+            slate_date=args.date,
+            template_path=args.template,
+            backtest_date=args.backtest_date,
+            bpp_dir=args.bpp_dir,
+            fanduel_csv=args.fanduel,
+            vegas_csv=args.vegas_csv,
+            props_csv=args.props_csv,
+            fetch_live_props=args.fetch_live_props,
+            vendor_own_csv=args.vendor_own,
+            stances_csv=args.stances,
+            allow_unmatched_stances=args.allow_unmatched_stances,
+            weather_flags_csv=args.weather_flags,
+            skip_live_lineups=args.skip_live_lineups,
+            skip_preflight=args.skip_preflight,
+            pool_size=args.pool_size,
+            field_size=args.field_size,
+            total_draws=args.draws,
+            oos_draws=args.oos_draws,
+            b_mult_override=args.b_mult,
+            device=args.device,
+            out_dir=args.out_dir,
+            export_dir=args.export_dir,
+            seed=args.seed,
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
     print(
         f"=== MLB SLATE COMPLETE ({summary['slate_date']}, {summary['slate_profile']}, "

@@ -18,7 +18,11 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from slate_optimizer.ingestion.text_utils import canonicalize_series, canonicalize_string
+from slate_optimizer.ingestion.text_utils import (
+    canonicalize_series,
+    canonicalize_string,
+    normalize_mlb_team,
+)
 
 _MLB_SCHEDULE_URL = "https://statsapi.mlb.com/api/v1/schedule"
 _MLB_GAME_URL = "https://statsapi.mlb.com/api/v1.1/game/{game_pk}/feed/live"
@@ -82,12 +86,7 @@ _MLB_ABBREV_MAP: Dict[str, str] = {
 
 def _normalize_team(name_or_abbrev: str) -> str:
     """Resolve a full team name or abbreviation to standard FanDuel code."""
-    # Try full name first
-    code = _MLB_NAME_MAP.get(name_or_abbrev)
-    if code:
-        return code
-    # Then abbreviation
-    return _MLB_ABBREV_MAP.get(name_or_abbrev.upper(), name_or_abbrev.upper())
+    return normalize_mlb_team(name_or_abbrev)
 
 
 def _api_get(url: str, timeout: int = 15) -> dict:
