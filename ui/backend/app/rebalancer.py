@@ -198,10 +198,7 @@ def run_interactive_rebalance(
         n_lineups = min(total_sleeve_entries, n_cand)
     if "contest_id" in sleeve_df.columns and not sleeve_df["contest_id"].isna().all():
         max_single_contest = int(sleeve_df["contest_id"].astype(str).value_counts().max())
-        if max_single_contest > n_lineups and total_sleeve_entries <= max_single_contest:
-            n_lineups = min(n_cand, min(total_sleeve_entries, profile.max_mme_uniques))
-        else:
-            n_lineups = min(n_cand, max(n_lineups, min(max_single_contest, profile.max_mme_uniques)))
+        n_lineups = min(n_cand, max(n_lineups, max_single_contest))
     n_lineups = max(1, int(n_lineups))
 
     avg_fee = float(pd.to_numeric(sleeve_df["entry_fee"], errors="coerce").fillna(0.25).mean())

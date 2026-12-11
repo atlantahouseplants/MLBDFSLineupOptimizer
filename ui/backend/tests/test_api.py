@@ -630,6 +630,61 @@ def test_bundle_cache_invalidation_top1_parity_disk_stances_sweat_fallback_and_d
     assert [g["game_pk"] for g in sweat["games"]] == [777001]  # Matched NYY@BOS, excluded off-slate CHC@STL!
 
 
+def test_small_slate_rebalancer_fills_single_contest_above_mme_cap_with_zero_stale_banned_rows(tmp_path: Path) -> None:
+    """Verify small_2_4 slate rebalancer never leaves stale pre-rebalance rows when max_single_contest > max_mme_uniques."""
+    from slate_optimizer.optimizer.slate_profiles import SLATE_SIZE_PROFILES, SlateSizeProfile
+    from ui.backend.app.data_loader import load_slate_bundle
+    from ui.backend.app.rebalancer import run_interactive_rebalance
+
+    cfg = _build_synthetic_slate(tmp_path)
+    bundle = load_slate_bundle("2026-07-20", cfg)
+    # 6 entries in ONE contest ("12345-999"), pool has >= 18 candidates; patch small_2_4 max_mme_uniques=3 < 6
+    small_prof = SLATE_SIZE_PROFILES["small_2_4"]
+    tight_prof = SlateSizeProfile(
+        **{**small_prof.__dict__, "max_mme_uniques": 3}
+    )
+    with patch("ui.backend.app.rebalancer.classify_slate_size", return_value=tight_prof):
+        payload, draft_gdf = run_interactive_rebalance(
+            bundle,
+            bundle.grading_df,
+            sleeve="quarter_150",
+            b_mult=2.0,
+            max_pitcher_exposure=0.80,
+            max_batter_exposure=0.80,
+            max_stack_exposure=0.80,
+            min_uniques=1,
+            oos_ev_floor=0.50,
+            stance_max_pct={"P1": 0.0},
+        )
+    # Must select all 6 uniques to cover the single 6-entry contest (NOT truncate to 3 and leave 3 stale P1 rows!)
+    assert payload["after"]["n_selected"] == 6
+    assert "P1" not in set(draft_gdf["P"].astype(str))
+    assert len(draft_gdf) == 6
+    # Verify 0 intra-contest duplicate lineups
+    sigs = [frozenset(draft_gdf.iloc[i][["P", "C/1B", "2B", "3B", "SS", "OF1", "OF2", "OF3", "UTIL"]].astype(str)) for i in range(len(draft_gdf))]
+    assert len(set(sigs)) == 6
+
+    # Also verify multi-contest sleeve (2 contests x 3 entries = 6 total) DOES cap uniques at max_mme_uniques=3
+    multi_gdf = bundle.grading_df.copy()
+    multi_gdf.loc[multi_gdf.index >= 3, "contest_id"] = "12345-888"
+    with patch("ui.backend.app.rebalancer.classify_slate_size", return_value=tight_prof):
+        payload_m, draft_m = run_interactive_rebalance(
+            bundle,
+            multi_gdf,
+            sleeve="quarter_150",
+            b_mult=2.0,
+            max_pitcher_exposure=0.80,
+            max_batter_exposure=0.80,
+            max_stack_exposure=0.80,
+            min_uniques=1,
+            oos_ev_floor=0.50,
+            stance_max_pct={"P1": 0.0},
+        )
+    assert payload_m["after"]["n_selected"] == 3
+    assert "P1" not in set(draft_m["P"].astype(str))
+    assert len(draft_m) == 6
+
+
 @pytest.mark.skipif(
     not (REPO_ROOT / "output" / "sim_matrices_2026-07-20.npz").exists(),
     reason="Real 2026-07-20 GPU sim matrices not yet generated in output/",

@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from .aliases import CanonicalMap, apply_aliases
-from .text_utils import canonicalize_series
+from .text_utils import canonicalize_series, normalize_mlb_team, normalize_mlb_team_series
 
 # Full team name → standard abbreviation (includes short names used by FantasyLabs)
 _TEAM_NAME_TO_CODE: Dict[str, str] = {
@@ -32,7 +32,7 @@ _TEAM_NAME_TO_CODE: Dict[str, str] = {
     "minnesota twins": "MIN", "twins": "MIN",
     "new york mets": "NYM", "mets": "NYM",
     "new york yankees": "NYY", "yankees": "NYY",
-    "oakland athletics": "OAK", "athletics": "OAK",
+    "oakland athletics": "ATH", "athletics": "ATH",
     "philadelphia phillies": "PHI", "phillies": "PHI",
     "pittsburgh pirates": "PIT", "pirates": "PIT",
     "san diego padres": "SD", "padres": "SD",
@@ -77,9 +77,7 @@ class BattingOrderLoader:
             )
 
         entries = df.copy()
-        entries["team_code"] = (
-            entries["team"].astype(str).str.upper().str.strip()
-        )
+        entries["team_code"] = normalize_mlb_team_series(entries["team"])
         entries["batting_order_position"] = (
             pd.to_numeric(entries["order_position"], errors="coerce")
             .round()
@@ -171,8 +169,8 @@ def parse_lineup_paste(text: str) -> pd.DataFrame:
         if m:
             away_name = m.group(1).strip().lower()
             home_name = m.group(2).strip().lower()
-            current_away = _TEAM_NAME_TO_CODE.get(away_name, away_name.upper())
-            current_home = _TEAM_NAME_TO_CODE.get(home_name, home_name.upper())
+            current_away = normalize_mlb_team(_TEAM_NAME_TO_CODE.get(away_name, away_name))
+            current_home = normalize_mlb_team(_TEAM_NAME_TO_CODE.get(home_name, home_name))
             lineup_count = 0
             pitcher_count = 0
             continue
