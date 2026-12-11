@@ -21,8 +21,8 @@ def _synthetic_mlb_slate(n_games: int = 6) -> pd.DataFrame:
     for g in range(n_games):
         t_a, t_b = teams[2 * g], teams[2 * g + 1]
         for tm, opp in ((t_a, t_b), (t_b, t_a)):
-            # Normal starter pitcher (>= $6,500, >= 5.0 IP)
-            p_sal = 7200 + (hash(tm) % 4) * 900
+            # Normal starter pitcher (>= $6,500, >= 5.0 IP), deterministic across PYTHONHASHSEED
+            p_sal = 7200 + (int(tm[1:]) % 4) * 900
             rows.append(
                 {
                     "fd_player_id": f"P_{tm}",

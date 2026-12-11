@@ -1062,19 +1062,26 @@ def generate_mlb_field_fast(
                         got_by_shape[sh_code] += len(take)
                         taken_round += len(take)
 
-            # Adaptive gentle relaxation only when acceptance rate is starveling (<1%)
+            # Adaptive gentle relaxation only when acceptance rate is starving (<1%)
             # (never triggers on normal real slates, prevents stalling on tight/synthetic slates).
             acc_rate = len(batch) / float(max(1, bsz))
             if acc_rate < 0.01 or (taken_round == 0) or (round_i >= 10 and rem_total > 0):
-                cur_min_sal = max(28_000, cur_min_sal - 700)
-                cur_floor = cur_floor * 0.95
+                floor_sal_min = 25_000 if round_i >= 20 else 28_000
+                cur_min_sal = max(floor_sal_min, cur_min_sal - 800)
+                cur_floor = 0.0 if round_i >= 28 else (cur_floor * 0.94)
 
         if tier_chunks:
             collected.append(np.vstack(tier_chunks))
 
     if not collected:
         raise RuntimeError("Vectorized MLB field generator produced 0 valid lineups.")
-    gen_field = np.vstack(collected)[:target_field_n]
+    gen_field = np.vstack(collected)
+    if len(gen_field) < target_field_n:
+        # Final safety top-up for extreme salary-skewed synthetic/tiny slates so total_entries == field_size
+        deficit = target_field_n - len(gen_field)
+        pad_idx = rng.integers(0, len(gen_field), size=deficit)
+        gen_field = np.vstack([gen_field, gen_field[pad_idx]])
+    gen_field = gen_field[:target_field_n]
 
     # Measure realized field ownership, stack shapes & average salary/projection
     realized_counts = np.bincount(gen_field.ravel(), minlength=n_players).astype(np.float64)
