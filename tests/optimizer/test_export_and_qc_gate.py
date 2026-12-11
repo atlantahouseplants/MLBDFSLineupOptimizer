@@ -75,7 +75,7 @@ def test_stride_dealer_balances_pitcher_stack_and_prevents_intracontest_dupes() 
 
 
 def test_positional_template_writer_preserves_mar26_header_and_right_ref_columns(tmp_path: Path) -> None:
-    mar26 = REPO_ROOT / "FanDuel-MLB-2026-03-26-127566-entries-upload-template.csv"
+    mar26 = REPO_ROOT / "tests" / "fixtures" / "FanDuel-MLB-2026-03-26-127566-entries-upload-template.csv"
     out_csv = tmp_path / "mar26_test_out.csv"
 
     # Fill 2 rows in first contest and verify byte-identical header + right-side reference cols on all 1,216 rows

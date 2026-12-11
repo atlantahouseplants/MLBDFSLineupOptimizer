@@ -98,7 +98,7 @@ def test_slate_size_profiles_and_mar26_template_book() -> None:
     assert classify_slate_size(3).allow_cross_contest_repeat is True
     assert classify_slate_size(12).allow_cross_contest_repeat is False
 
-    mar26 = REPO_ROOT / "FanDuel-MLB-2026-03-26-127566-entries-upload-template.csv"
+    mar26 = REPO_ROOT / "tests" / "fixtures" / "FanDuel-MLB-2026-03-26-127566-entries-upload-template.csv"
     assert mar26.exists()
     buckets, total = parse_template_book(mar26)
     assert total == 300
