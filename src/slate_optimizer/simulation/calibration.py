@@ -185,16 +185,58 @@ class SimulationCalibration:
         return float(pos_mean + cap_sd * pos_sd)
 
     # -- pitchers --------------------------------------------------------
-    def classify_pitcher_role(self, bpp_innings: Optional[float]) -> PitcherRole:
-        """Classify pitcher into true opener (<2.5 IP), short-leash (2.5-4.5 IP), or starter."""
-        if bpp_innings is None:
+    @staticmethod
+    def _is_explicitly_non_probable(
+        probable_pitcher: Optional[object] = None,
+        starter_tag: Optional[str] = None,
+    ) -> bool:
+        if starter_tag is not None:
+            stag = str(starter_tag).strip().upper()
+            if stag == "NON_PROBABLE_SP":
+                return True
+        if probable_pitcher is not None:
+            if isinstance(probable_pitcher, (bool,)):
+                return not probable_pitcher
+            txt = str(probable_pitcher).strip().upper()
+            if txt in ("NO", "N", "FALSE", "0"):
+                return True
+        return False
+
+    def classify_pitcher_role(
+        self,
+        bpp_innings: Optional[float],
+        *,
+        salary: Optional[float] = None,
+        probable_pitcher: Optional[object] = None,
+        starter_tag: Optional[str] = None,
+    ) -> PitcherRole:
+        """Classify pitcher into true opener (<2.5 IP), short-leash (2.5-4.5 IP), or starter.
+
+        When ``bpp_innings`` is missing (``None`` / ``NaN`` / ``<= 0``), non-probable
+        pitchers or cheap pitchers (``< $7,000``) are treated as ``opener`` /
+        ``short_leash`` rather than defaulting to a full 5.0 IP starter.
+        """
+        ip: Optional[float] = None
+        if bpp_innings is not None:
+            try:
+                val = float(bpp_innings)
+                if math.isfinite(val) and val > 0.0:
+                    ip = val
+            except (TypeError, ValueError):
+                ip = None
+
+        if ip is None:
+            if self._is_explicitly_non_probable(probable_pitcher=probable_pitcher, starter_tag=starter_tag):
+                return "opener"
+            if salary is not None:
+                try:
+                    sal = float(salary)
+                    if math.isfinite(sal) and 0.0 < sal < 7_000.0:
+                        return "opener" if sal < 6_000.0 else "short_leash"
+                except (TypeError, ValueError):
+                    pass
             return "starter"
-        try:
-            ip = float(bpp_innings)
-        except (TypeError, ValueError):
-            return "starter"
-        if not math.isfinite(ip) or ip <= 0.0:
-            return "starter"
+
         if ip < float(self.pitcher_opener_ip_threshold):
             return "opener"
         if ip < float(self.pitcher_short_leash_ip_threshold):
@@ -206,8 +248,17 @@ class SimulationCalibration:
         projection: float,
         volatility_scale: float = 1.0,
         bpp_innings: Optional[float] = None,
+        *,
+        salary: Optional[float] = None,
+        probable_pitcher: Optional[object] = None,
+        starter_tag: Optional[str] = None,
     ) -> float:
-        role = self.classify_pitcher_role(bpp_innings)
+        role = self.classify_pitcher_role(
+            bpp_innings,
+            salary=salary,
+            probable_pitcher=probable_pitcher,
+            starter_tag=starter_tag,
+        )
         vol = max(volatility_scale, 0.05)
         if role == "opener":
             return float(max(self.pitcher_opener_sd, 1.5) * vol)
@@ -221,10 +272,26 @@ class SimulationCalibration:
         projection: float,
         volatility_scale: float = 1.0,
         bpp_innings: Optional[float] = None,
+        *,
+        salary: Optional[float] = None,
+        probable_pitcher: Optional[object] = None,
+        starter_tag: Optional[str] = None,
     ) -> tuple[float, float, float, PitcherRole]:
         """Return (sd, lower_bound, upper_bound, pitcher_role) for a pitcher."""
-        role = self.classify_pitcher_role(bpp_innings)
-        sd = self.pitcher_sd(projection, volatility_scale=volatility_scale, bpp_innings=bpp_innings)
+        role = self.classify_pitcher_role(
+            bpp_innings,
+            salary=salary,
+            probable_pitcher=probable_pitcher,
+            starter_tag=starter_tag,
+        )
+        sd = self.pitcher_sd(
+            projection,
+            volatility_scale=volatility_scale,
+            bpp_innings=bpp_innings,
+            salary=salary,
+            probable_pitcher=probable_pitcher,
+            starter_tag=starter_tag,
+        )
         proj = float(projection)
         if role == "opener":
             lower = float(self.pitcher_opener_lower_bound)

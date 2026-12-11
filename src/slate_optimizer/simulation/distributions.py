@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Dict, Literal, Optional
 
 import numpy as np
 import pandas as pd
+from scipy.special import gammainc, gammaincc
 from scipy.stats import gamma as gamma_dist
 from scipy.stats import lognorm, truncnorm
 
@@ -117,7 +118,16 @@ class PlayerDistribution:
 
     def mean(self) -> float:
         if self.dist_type == "hurdle_gamma":
-            positive_mean = self.shift + self.gamma_shape * self.gamma_scale
+            if math.isfinite(self.upper_cap) and self.upper_cap > self.shift:
+                c = float(self.upper_cap - self.shift)
+                x = c / max(float(self.gamma_scale), 1e-12)
+                capped_excess = (
+                    float(self.gamma_shape) * float(self.gamma_scale) * float(gammainc(self.gamma_shape + 1.0, x))
+                    + c * float(gammaincc(self.gamma_shape, x))
+                )
+                positive_mean = self.shift + capped_excess * self.pos_cap_scale
+            else:
+                positive_mean = self.shift + self.gamma_shape * self.gamma_scale
             return float((1.0 - self.p_zero) * positive_mean)
         if self.dist_type == "lognormal":
             return float(math.exp(self.mu + 0.5 * self.sigma ** 2) + self.shift)
@@ -226,7 +236,12 @@ def _fit_calibrated_distributions(
             except (TypeError, ValueError):
                 bpp_ip = None
             sigma, lower, upper, role = calibration.pitcher_parameters(
-                mean, volatility_scale=volatility_scale, bpp_innings=bpp_ip
+                mean,
+                volatility_scale=volatility_scale,
+                bpp_innings=bpp_ip,
+                salary=salary,
+                probable_pitcher=record.get("probable_pitcher"),
+                starter_tag=record.get("starter_tag"),
             )
             # Cutting the tails moves the mean a little; shift the centre
             # so the simulated mean still equals the projection.
@@ -272,16 +287,22 @@ def _fit_calibrated_distributions(
             upper_cap = calibration.hitter_upper_cap(
                 mean, volatility_scale=volatility_scale, hit_prob=hit_prob, hr_prob=hr_prob
             )
-            # Compute tiny mean-restoring scale factor when upper_cap clips the far right tail
+            # Compute exact mean-restoring scale factor when upper_cap clips the right tail:
+            #   E[min(G, c)] = a * theta * P(a + 1, c / theta) + c * Q(a, c / theta)
+            # where P = regularized lower incomplete gamma (gammainc) and Q = upper tail mass (gammaincc).
             pos_cap_scale = 1.0
             if math.isfinite(upper_cap) and mean > 0.0 and p_zero < 0.995:
-                grid = np.linspace(0.005, 0.995, 199)
-                raw_pos = shift + gamma_dist.ppf(grid, a=shape, scale=scale)
-                capped_pos = np.minimum(raw_pos, upper_cap)
+                cap_excess = float(upper_cap - shift)
                 target_pos_mean = mean / (1.0 - p_zero)
-                capped_excess = float(np.mean(capped_pos)) - shift
-                if capped_excess > 1e-6 and target_pos_mean > shift:
-                    pos_cap_scale = float(np.clip((target_pos_mean - shift) / capped_excess, 0.95, 1.15))
+                target_excess = target_pos_mean - shift
+                if cap_excess > 1e-6 and target_excess > 1e-6:
+                    x_cap = cap_excess / max(float(scale), 1e-12)
+                    capped_excess = (
+                        float(shape) * float(scale) * float(gammainc(shape + 1.0, x_cap))
+                        + cap_excess * float(gammaincc(shape, x_cap))
+                    )
+                    if capped_excess > 1e-9:
+                        pos_cap_scale = float(np.clip(target_excess / capped_excess, 0.95, 1.15))
 
             dist = PlayerDistribution(
                 fd_player_id=player_id,

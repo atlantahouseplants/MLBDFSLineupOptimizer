@@ -131,21 +131,35 @@ def fit_hitter_model(batters: pd.DataFrame, shift: float = 3.0) -> Dict[str, flo
     }
 
 
+def _classify_pitcher_roles_series(pitchers: pd.DataFrame) -> np.ndarray:
+    """Classify pitcher rows into opener / short_leash / starter without defaulting NaN cheap/non-probable arms to 5.0 IP."""
+    cal_ref = SimulationCalibration()
+    ip_col = pd.to_numeric(pitchers["bpp_innings"], errors="coerce").tolist() if "bpp_innings" in pitchers.columns else [np.nan] * len(pitchers)
+    sal_col = pd.to_numeric(pitchers["salary"], errors="coerce").tolist() if "salary" in pitchers.columns else [np.nan] * len(pitchers)
+    prob_col = pitchers["probable_pitcher"].tolist() if "probable_pitcher" in pitchers.columns else [None] * len(pitchers)
+    tag_col = pitchers["starter_tag"].tolist() if "starter_tag" in pitchers.columns else [None] * len(pitchers)
+    roles = [
+        cal_ref.classify_pitcher_role(
+            None if (ip is None or pd.isna(ip)) else float(ip),
+            salary=None if (sal is None or pd.isna(sal)) else float(sal),
+            probable_pitcher=None if (pr is None or (isinstance(pr, float) and np.isnan(pr))) else pr,
+            starter_tag=None if (tg is None or pd.isna(tg)) else str(tg),
+        )
+        for ip, sal, pr, tg in zip(ip_col, sal_col, prob_col, tag_col)
+    ]
+    return np.asarray(roles, dtype=object)
+
+
 def fit_pitcher_model(pitchers: pd.DataFrame) -> Dict[str, float]:
     """Bucket-stratified pitcher spread: true openers (<2.5 IP), short-leash (2.5-4.5 IP), starters (>=4.5 IP)."""
     proj = pitchers["projection"].to_numpy(dtype=float)
     resid = pitchers["resid"].to_numpy(dtype=float)
     overall = float(np.sqrt(np.mean(resid**2)))
 
-    has_ip = "bpp_innings" in pitchers.columns and pd.to_numeric(pitchers["bpp_innings"], errors="coerce").notna().any()
-    if has_ip:
-        ip = pd.to_numeric(pitchers["bpp_innings"], errors="coerce").fillna(5.0).to_numpy(dtype=float)
-    else:
-        ip = np.full(len(pitchers), 5.0, dtype=float)
-
-    opener_mask = ip < 2.5
-    short_mask = (ip >= 2.5) & (ip < 4.5)
-    starter_mask = ip >= 4.5
+    role_arr = _classify_pitcher_roles_series(pitchers)
+    opener_mask = role_arr == "opener"
+    short_mask = role_arr == "short_leash"
+    starter_mask = role_arr == "starter"
 
     opener_sd = float(np.sqrt(np.mean(resid[opener_mask] ** 2))) if opener_mask.sum() >= 5 else 5.35
     short_sd = float(np.sqrt(np.mean(resid[short_mask] ** 2))) if short_mask.sum() >= 10 else 12.72
@@ -163,9 +177,20 @@ def fit_pitcher_model(pitchers: pd.DataFrame) -> Dict[str, float]:
             factor = st_overall / implied if implied > 0 else 1.0
             slope, intercept = slope * factor, intercept * factor
 
+    # Also compute unbucketed fallback linear SD in case LOSO-CV rejects bucketed SD
+    unb_slope, unb_intercept = 0.0, overall
+    if len(proj) >= 60 and np.std(proj) > 1e-6:
+        fs, fi = np.polyfit(proj, np.abs(resid) * np.sqrt(np.pi / 2.0), 1)
+        if fs > 0 and fi > 0:
+            imp_u = float(np.sqrt(np.mean((fi + fs * proj) ** 2)))
+            fac_u = overall / imp_u if imp_u > 0 else 1.0
+            unb_slope, unb_intercept = float(fs * fac_u), float(fi * fac_u)
+
     return {
         "pitcher_sd_intercept": round(intercept, 3),
         "pitcher_sd_slope": round(slope, 4),
+        "pitcher_unbucketed_sd_intercept": round(unb_intercept, 3),
+        "pitcher_unbucketed_sd_slope": round(unb_slope, 4),
         "pitcher_upper_sd": 2.1,
         "pitcher_starter_hard_cap": 62.0,
         "pitcher_opener_sd": round(opener_sd, 3),
@@ -186,19 +211,51 @@ def _crps_from_quantiles(q_samples: np.ndarray, actuals: np.ndarray) -> float:
 
 
 def loso_cv_marginals(frame: pd.DataFrame) -> Dict[str, float]:
-    """Leave-one-slate-out CV comparing CV-gated feature marginals against the 2026 baseline."""
+    """Leave-one-slate-out CV evaluating each feature term individually on CRPS vs baseline."""
     qs = np.linspace(0.005, 0.995, 199)
     bats = frame[frame["player_type"] == "batter"].copy()
     arms = frame[frame["player_type"] == "pitcher"].copy()
     dates = sorted(frame["date"].astype(str).unique())
 
-    b_base_q, b_feat_q, b_y = [], [], []
-    p_base_q, p_feat_q, p_y = [], [], []
+    b_base_q, b_feat_q, b_pzero_q, b_power_q, b_cap_q, b_y = [], [], [], [], [], []
+    p_base_q, p_feat_q, p_buck_q, p_cap_q, p_y = [], [], [], [], []
 
     for d in dates:
         b_tr, b_te = bats[bats["date"].astype(str) != d], bats[bats["date"].astype(str) == d]
         if len(b_tr) >= 200 and len(b_te) > 0:
             h_fit = fit_hitter_model(b_tr)
+            base_kw = dict(
+                hitter_zero_scale=h_fit["hitter_zero_scale"],
+                hitter_positive_cv=h_fit["hitter_positive_cv"],
+                hitter_positive_shift=h_fit["hitter_positive_shift"],
+                hitter_upper_sd_cap=float("inf"),
+                hitter_use_feature_pzero=False,
+                hitter_power_cv_slope=0.0,
+            )
+            cal_base = SimulationCalibration(**base_kw)
+            cal_pzero = SimulationCalibration(
+                **{
+                    **base_kw,
+                    "hitter_use_feature_pzero": h_fit["hitter_use_feature_pzero"],
+                    "hitter_pzero_intercept": h_fit["hitter_pzero_intercept"],
+                    "hitter_pzero_proj_coef": h_fit["hitter_pzero_proj_coef"],
+                    "hitter_pzero_hit_coef": h_fit["hitter_pzero_hit_coef"],
+                    "hitter_pzero_hr_coef": h_fit["hitter_pzero_hr_coef"],
+                }
+            )
+            cal_power = SimulationCalibration(
+                **{
+                    **base_kw,
+                    "hitter_power_cv_slope": h_fit["hitter_power_cv_slope"],
+                    "hitter_power_ratio_mean": h_fit["hitter_power_ratio_mean"],
+                }
+            )
+            cal_cap = SimulationCalibration(
+                **{
+                    **base_kw,
+                    "hitter_upper_sd_cap": h_fit["hitter_upper_sd_cap"],
+                }
+            )
             cal_feat = SimulationCalibration(
                 hitter_zero_scale=h_fit["hitter_zero_scale"],
                 hitter_positive_cv=h_fit["hitter_positive_cv"],
@@ -212,21 +269,19 @@ def loso_cv_marginals(frame: pd.DataFrame) -> Dict[str, float]:
                 hitter_power_cv_slope=h_fit["hitter_power_cv_slope"],
                 hitter_power_ratio_mean=h_fit["hitter_power_ratio_mean"],
             )
-            cal_base = SimulationCalibration(
-                hitter_zero_scale=h_fit["hitter_zero_scale"],
-                hitter_positive_cv=h_fit["hitter_positive_cv"],
-                hitter_positive_shift=h_fit["hitter_positive_shift"],
-                hitter_upper_sd_cap=float("inf"),
-                hitter_use_feature_pzero=False,
-                hitter_power_cv_slope=0.0,
-            )
             te_work = b_te.copy()
             te_work["proj_fd_mean"] = te_work["projection"]
             te_work["fd_player_id"] = [f"b_{i}" for i in range(len(te_work))]
-            d_base = fit_player_distributions(te_work, calibration=cal_base)
-            d_feat = fit_player_distributions(te_work, calibration=cal_feat)
-            b_base_q.append(np.vstack([d_base[pid].ppf(qs) for pid in te_work["fd_player_id"]]))
-            b_feat_q.append(np.vstack([d_feat[pid].ppf(qs) for pid in te_work["fd_player_id"]]))
+            pids_b = te_work["fd_player_id"].tolist()
+            for cal_obj, acc in (
+                (cal_base, b_base_q),
+                (cal_pzero, b_pzero_q),
+                (cal_power, b_power_q),
+                (cal_cap, b_cap_q),
+                (cal_feat, b_feat_q),
+            ):
+                d_map = fit_player_distributions(te_work, calibration=cal_obj)
+                acc.append(np.vstack([d_map[pid].ppf(qs) for pid in pids_b]))
             b_y.append(b_te["actual"].to_numpy(dtype=float))
 
         p_tr, p_te = arms[arms["date"].astype(str) != d], arms[arms["date"].astype(str) == d]
@@ -247,6 +302,26 @@ def loso_cv_marginals(frame: pd.DataFrame) -> Dict[str, float]:
                 pitcher_sd_slope=sl0 * fac0,
                 pitcher_upper_sd=2.3,
                 pitcher_starter_hard_cap=999.0,
+                pitcher_short_leash_hard_cap=999.0,
+                pitcher_opener_ip_threshold=0.0,
+                pitcher_short_leash_ip_threshold=0.0,
+            )
+            cal_p_buck = SimulationCalibration(
+                pitcher_sd_intercept=p_fit["pitcher_sd_intercept"],
+                pitcher_sd_slope=p_fit["pitcher_sd_slope"],
+                pitcher_upper_sd=2.3,
+                pitcher_starter_hard_cap=999.0,
+                pitcher_short_leash_hard_cap=999.0,
+                pitcher_opener_sd=p_fit["pitcher_opener_sd"],
+                pitcher_short_leash_sd=p_fit["pitcher_short_leash_sd"],
+                pitcher_short_leash_upper_sd=2.3,
+            )
+            cal_p_cap = SimulationCalibration(
+                pitcher_sd_intercept=ic0 * fac0,
+                pitcher_sd_slope=sl0 * fac0,
+                pitcher_upper_sd=p_fit["pitcher_upper_sd"],
+                pitcher_starter_hard_cap=p_fit["pitcher_starter_hard_cap"],
+                pitcher_short_leash_hard_cap=p_fit["pitcher_short_leash_hard_cap"],
                 pitcher_opener_ip_threshold=0.0,
                 pitcher_short_leash_ip_threshold=0.0,
             )
@@ -263,24 +338,55 @@ def loso_cv_marginals(frame: pd.DataFrame) -> Dict[str, float]:
             te_p = p_te.copy()
             te_p["proj_fd_mean"] = te_p["projection"]
             te_p["fd_player_id"] = [f"p_{i}" for i in range(len(te_p))]
-            dp_base = fit_player_distributions(te_p, calibration=cal_p_base)
-            dp_feat = fit_player_distributions(te_p, calibration=cal_p_feat)
-            p_base_q.append(np.vstack([dp_base[pid].ppf(qs) for pid in te_p["fd_player_id"]]))
-            p_feat_q.append(np.vstack([dp_feat[pid].ppf(qs) for pid in te_p["fd_player_id"]]))
+            pids_p = te_p["fd_player_id"].tolist()
+            for cal_obj, acc in (
+                (cal_p_base, p_base_q),
+                (cal_p_buck, p_buck_q),
+                (cal_p_cap, p_cap_q),
+                (cal_p_feat, p_feat_q),
+            ):
+                d_map = fit_player_distributions(te_p, calibration=cal_obj)
+                acc.append(np.vstack([d_map[pid].ppf(qs) for pid in pids_p]))
             p_y.append(p_te["actual"].to_numpy(dtype=float))
 
     out: Dict[str, float] = {}
     if b_y:
-        qb, qf, y = np.vstack(b_base_q), np.vstack(b_feat_q), np.concatenate(b_y)
-        out["hitter_loso_crps_base"] = _crps_from_quantiles(qb, y)
+        qb = np.vstack(b_base_q)
+        qf = np.vstack(b_feat_q)
+        qpz = np.vstack(b_pzero_q)
+        qpw = np.vstack(b_power_q)
+        qcp = np.vstack(b_cap_q)
+        y = np.concatenate(b_y)
+        crps_base = _crps_from_quantiles(qb, y)
+        crps_pzero = _crps_from_quantiles(qpz, y)
+        crps_power = _crps_from_quantiles(qpw, y)
+        crps_cap = _crps_from_quantiles(qcp, y)
+        out["hitter_loso_crps_base"] = crps_base
+        out["hitter_loso_crps_pzero"] = crps_pzero
+        out["hitter_loso_crps_power_cv"] = crps_power
+        out["hitter_loso_crps_upper_cap"] = crps_cap
         out["hitter_loso_crps_feat"] = _crps_from_quantiles(qf, y)
+        out["accepted_hitter_feature_pzero"] = 1.0 if crps_pzero < crps_base else 0.0
+        out["accepted_hitter_power_cv_slope"] = 1.0 if crps_power < crps_base else 0.0
+        out["accepted_hitter_upper_sd_cap"] = 1.0 if crps_cap < crps_base else 0.0
         out["hitter_loso_p99_actual"] = float(np.quantile(y, 0.99))
         out["hitter_loso_p99_base"] = float(np.quantile(qb, 0.99))
         out["hitter_loso_p99_feat"] = float(np.quantile(qf, 0.99))
     if p_y:
-        qb, qf, y = np.vstack(p_base_q), np.vstack(p_feat_q), np.concatenate(p_y)
-        out["pitcher_loso_crps_base"] = _crps_from_quantiles(qb, y)
+        qb = np.vstack(p_base_q)
+        qf = np.vstack(p_feat_q)
+        qbk = np.vstack(p_buck_q)
+        qcp = np.vstack(p_cap_q)
+        y = np.concatenate(p_y)
+        crps_base = _crps_from_quantiles(qb, y)
+        crps_buck = _crps_from_quantiles(qbk, y)
+        crps_cap = _crps_from_quantiles(qcp, y)
+        out["pitcher_loso_crps_base"] = crps_base
+        out["pitcher_loso_crps_buckets"] = crps_buck
+        out["pitcher_loso_crps_hard_cap"] = crps_cap
         out["pitcher_loso_crps_feat"] = _crps_from_quantiles(qf, y)
+        out["accepted_pitcher_innings_buckets"] = 1.0 if crps_buck < crps_base else 0.0
+        out["accepted_pitcher_hard_cap"] = 1.0 if crps_cap < crps_base else 0.0
         out["pitcher_loso_p99_actual"] = float(np.quantile(y, 0.99))
         out["pitcher_loso_p99_base"] = float(np.quantile(qb, 0.99))
         out["pitcher_loso_p99_feat"] = float(np.quantile(qf, 0.99))
@@ -643,28 +749,47 @@ def calibrate(
     slot_means = bats[bats["slot"].between(1, 9)].groupby("slot")["projection"].mean().to_dict()
     pitcher_mean = float(arms["projection"].mean())
 
+    # Gate each feature term individually on LOSO-CV CRPS so non-improving terms are automatically dropped.
+    cv_notes = loso_cv_marginals(frame) if frame["date"].nunique() >= 4 else {}
+
+    use_feat_pzero = bool(hitter["hitter_use_feature_pzero"])
+    power_cv_slope = float(hitter["hitter_power_cv_slope"])
+    hitter_cap = float(hitter["hitter_upper_sd_cap"])
+    if cv_notes:
+        if cv_notes.get("accepted_hitter_feature_pzero", 1.0) < 0.5:
+            use_feat_pzero = False
+        if cv_notes.get("accepted_hitter_power_cv_slope", 1.0) < 0.5:
+            power_cv_slope = 0.0
+        if cv_notes.get("accepted_hitter_upper_sd_cap", 1.0) < 0.5:
+            hitter_cap = float("inf")
+
+    use_p_buckets = cv_notes.get("accepted_pitcher_innings_buckets", 1.0) >= 0.5 if cv_notes else True
+    use_p_cap = cv_notes.get("accepted_pitcher_hard_cap", 1.0) >= 0.5 if cv_notes else True
+
     base = SimulationCalibration(
         hitter_zero_scale=hitter["hitter_zero_scale"],
         hitter_positive_cv=hitter["hitter_positive_cv"],
         hitter_positive_shift=hitter["hitter_positive_shift"],
-        hitter_upper_sd_cap=hitter["hitter_upper_sd_cap"],
-        hitter_use_feature_pzero=hitter["hitter_use_feature_pzero"],
+        hitter_upper_sd_cap=hitter_cap,
+        hitter_use_feature_pzero=use_feat_pzero,
         hitter_pzero_intercept=hitter["hitter_pzero_intercept"],
         hitter_pzero_proj_coef=hitter["hitter_pzero_proj_coef"],
         hitter_pzero_hit_coef=hitter["hitter_pzero_hit_coef"],
         hitter_pzero_hr_coef=hitter["hitter_pzero_hr_coef"],
-        hitter_power_cv_slope=hitter["hitter_power_cv_slope"],
+        hitter_power_cv_slope=power_cv_slope,
         hitter_power_ratio_mean=hitter["hitter_power_ratio_mean"],
-        pitcher_sd_intercept=pitcher["pitcher_sd_intercept"],
-        pitcher_sd_slope=pitcher["pitcher_sd_slope"],
-        pitcher_upper_sd=pitcher["pitcher_upper_sd"],
-        pitcher_starter_hard_cap=pitcher["pitcher_starter_hard_cap"],
+        pitcher_sd_intercept=pitcher["pitcher_sd_intercept"] if use_p_buckets else pitcher["pitcher_unbucketed_sd_intercept"],
+        pitcher_sd_slope=pitcher["pitcher_sd_slope"] if use_p_buckets else pitcher["pitcher_unbucketed_sd_slope"],
+        pitcher_opener_ip_threshold=2.5 if use_p_buckets else 0.0,
+        pitcher_short_leash_ip_threshold=4.5 if use_p_buckets else 0.0,
+        pitcher_upper_sd=pitcher["pitcher_upper_sd"] if use_p_cap else 2.3,
+        pitcher_starter_hard_cap=pitcher["pitcher_starter_hard_cap"] if use_p_cap else 999.0,
         pitcher_opener_sd=pitcher["pitcher_opener_sd"],
         pitcher_short_leash_sd=pitcher["pitcher_short_leash_sd"],
-        pitcher_short_leash_upper_sd=pitcher["pitcher_short_leash_upper_sd"],
-        pitcher_short_leash_hard_cap=pitcher["pitcher_short_leash_hard_cap"],
+        pitcher_short_leash_upper_sd=pitcher["pitcher_short_leash_upper_sd"] if use_p_cap else 2.3,
+        pitcher_short_leash_hard_cap=pitcher["pitcher_short_leash_hard_cap"] if use_p_cap else 999.0,
         copula_nu=int(copula_nu),
-        source=f"LOSO-CV fitted to real box scores, projection column {proj_col}",
+        source=f"LOSO-CV gated to real box scores, projection column {proj_col}",
         slates_used=int(frame["date"].nunique()),
         hitter_starts=int(len(bats)),
         pitcher_starts=int(len(arms)),
@@ -673,7 +798,6 @@ def calibrate(
     fitted = fit_copula(base, targets, slot_means, pitcher_mean, num_simulations=num_simulations)
     simulated = simulated_correlations(fitted, slot_means, pitcher_mean, num_simulations=num_simulations, seed=999)
     validation = validation_tables(frame, fitted, draws=validation_draws) if validate else pd.DataFrame()
-    cv_notes = loso_cv_marginals(frame) if frame["date"].nunique() >= 4 else {}
     notes = {
         "observed_hitter_zero_rate": hitter["observed_zero_rate"],
         "observed_hitter_sd": hitter["observed_sd"],

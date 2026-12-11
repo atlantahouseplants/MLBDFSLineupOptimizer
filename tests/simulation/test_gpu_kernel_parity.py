@@ -243,3 +243,117 @@ def test_run_mlb_ensemble_gpu_regimes_oos_and_weak_field_guardrail() -> None:
         assert pm.dtype == np.float32
     assert res["ensemble"]["field_too_weak_warning"] is True
     assert "FIELD_TOO_WEAK" in str(res["ensemble"]["field_realism_note"])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"] if HAS_CUDA else ["cpu"])
+def test_marginal_scoring_zero_self_crowding_exact_tie_splitting_and_entry_rank_pcts(device: str) -> None:
+    """Verify: (1) 0 candidate self-crowding, (2) exact distinct-lineup tie-splitting,
+    (3) cumulative entry-rank percentiles, (4) 15%-20% 1st-place shares, and (5) CUDA-vs-CPU 1e-5 parity."""
+    from slate_optimizer.simulation.gpu_kernel import (
+        CANONICAL_MLB_NOMINAL_FIELD_SIZE,
+        build_canonical_mlb_cum_curves,
+    )
+
+    # 1. Verify all 4 canonical curves anchor 1st place strictly inside 15%-20% of prize pool
+    curves = build_canonical_mlb_cum_curves(50_000, tier_entries=CANONICAL_MLB_NOMINAL_FIELD_SIZE)
+    for name, cum in curves.items():
+        p1 = float(cum[1] - cum[0])
+        pool = float(cum[-1])
+        share = p1 / pool
+        assert 0.15 <= share <= 0.20, f"{name} 1st-place share {share:.4f} outside [0.15, 0.20]"
+
+    # 2. Exact distinct-lineup tie-splitting (zero stable=True candidate-first bias)
+    # Construct 3 distinct lineups with identical score 90.0 (cand0 + oppA x2 + oppB x3) + 94 weaker opponents
+    n_players = 30
+    draws = np.full((n_players, 4), 10.0, dtype=np.float32)  # every player scores 10.0 -> players 0..26 score 90.0
+    draws[27:, :] = 5.0  # weaker players
+    cand0 = np.arange(0, 9, dtype=np.int64)
+    opp_a = np.arange(9, 18, dtype=np.int64)   # distinct lineup, same score 90.0!
+    opp_b = np.arange(18, 27, dtype=np.int64)  # distinct lineup, same score 90.0!
+    opp_weak = np.array([0, 1, 2, 3, 4, 5, 27, 28, 29], dtype=np.int64)  # score 75.0
+    lu = np.vstack([cand0, opp_a, opp_b, opp_weak])
+    counts = np.array([1, 2, 3, 94], dtype=np.int64)  # 99 opponents + 1 marginal candidate = 100 entries!
+    pay = np.zeros(100, dtype=np.float64)
+    pay[:6] = [100.0, 50.0, 30.0, 20.0, 10.0, 6.0]  # sum(1..6) = 216.0 -> 6-way tie = 36.0!
+
+    res_tie = score_mlb_contest_torch(
+        lu, counts, player_draws=draws, payout_array=pay, n_candidates=1, device=device
+    )
+    assert res_tie.total_entries == 100
+    assert abs(float(res_tie.ev_custom[0]) - 36.0) < 1e-5, (
+        f"Expected exact 6-way tie split 36.0, got {res_tie.ev_custom[0]} (tie bias!)"
+    )
+
+    # 3. Zero candidate self-crowding: adding 40 extra super-strong candidates must NOT alter cand0's EV!
+    rng = np.random.default_rng(314)
+    p_draws = np.round(rng.uniform(0.0, 20.0, size=(36, 150)), 1).astype(np.float32)
+    opp_lu = np.array([rng.choice(36, size=9, replace=False) for _ in range(120)], dtype=np.int64)
+    opp_cnt = rng.integers(1, 5, size=120, dtype=np.int64)
+    sub_lu = opp_lu[:40].copy()
+    sub_cnt = opp_cnt[:40].copy()
+    c0 = np.array([[0, 1, 2, 3, 4, 5, 6, 7, 8]], dtype=np.int64)
+    extra_cands = np.array([rng.choice(36, size=9, replace=False) for _ in range(40)], dtype=np.int64)
+
+    r_solo = score_mlb_contest_torch(
+        np.vstack([c0, opp_lu]),
+        np.concatenate([[1], opp_cnt]),
+        player_draws=p_draws,
+        n_candidates=1,
+        n_candidates_retain=1,
+        retain_payout_draws=60,
+        tier_opponent_fields={"se_20max": (sub_lu, sub_cnt)},
+        device=device,
+    )
+    r_many = score_mlb_contest_torch(
+        np.vstack([c0, extra_cands, opp_lu]),
+        np.concatenate([np.ones(41, dtype=np.int64), opp_cnt]),
+        player_draws=p_draws,
+        n_candidates=41,
+        n_candidates_retain=41,
+        retain_payout_draws=60,
+        tier_opponent_fields={"se_20max": (sub_lu, sub_cnt)},
+        device=device,
+    )
+    assert r_solo.total_entries == r_many.total_entries == int(opp_cnt.sum()) + 1
+    assert r_many.tier_contest_sizes["se_20max"] == int(sub_cnt.sum()) + 1
+    for attr in ("ev_nickel_150", "ev_quarter_150", "ev_small_mid_gpp", "ev_se_20max", "win_pct", "top1_pct", "cash21_pct"):
+        assert abs(float(getattr(r_solo, attr)[0]) - float(getattr(r_many, attr)[0])) <= 1e-6
+
+    # 4. CUDA-vs-CPU parity <= 1e-5 in marginal candidate mode + tier_opponent_fields
+    ref_many = score_mlb_contest_cpu_reference(
+        np.vstack([c0, extra_cands, opp_lu]),
+        np.concatenate([np.ones(41, dtype=np.int64), opp_cnt]),
+        p_draws,
+        n_candidates=41,
+        n_candidates_retain=41,
+        retain_payout_draws=60,
+        tier_opponent_fields={"se_20max": (sub_lu, sub_cnt)},
+    )
+    for attr in ("ev_nickel_150", "ev_quarter_150", "ev_small_mid_gpp", "ev_se_20max"):
+        assert float(np.max(np.abs(getattr(r_many, attr) - getattr(ref_many, attr)))) <= 1e-5
+    assert np.array_equal(r_many.wins, ref_many.wins)
+    assert np.array_equal(r_many.top1_counts, ref_many.top1_counts)
+    assert np.array_equal(r_many.cash21_counts, ref_many.cash21_counts)
+    for key in MLB_CURVE_NAMES:
+        assert float(np.max(np.abs(r_many.payout_matrices[key] - ref_many.payout_matrices[key]))) <= 1e-5
+
+    # 5. Cumulative entry-rank percentiles (beg_p < frac * total_entries, NOT n_unique slices)
+    # 1 heavyweight opponent with count=25 beats cand0 -> beg_p=25 out of 100 entries (outside top 1%, 10%, 21%!)
+    # Under old n_unique slicing (n_unique=20), rank index 1 would falsely count as top 10% and cash21!
+    d_pct = np.zeros((20, 2), dtype=np.float32)
+    d_pct[:9, :] = 15.0    # heavyweight opponent scores 135
+    d_pct[9:18, :] = 10.0  # cand0 scores 90
+    d_pct[18:, :] = 1.0    # weaker opponents score < 90
+    lu_pct = np.vstack(
+        [
+            np.arange(9, 18, dtype=np.int64),  # cand0 (score 90)
+            np.arange(0, 9, dtype=np.int64),   # heavyweight opp (count=25, score 135)
+            *[np.array([10, 11, 12, 13, 14, 15, 16, 18, 19], dtype=np.int64) for _ in range(18)],
+        ]
+    )
+    cnt_pct = np.array([1, 25] + [4] * 18 + [], dtype=np.int64)  # 25 + 72 = 97 opponents + 1 cand = 98 entries
+    # beg_p for cand0 is 25, while 0.21 * 98 = 20.58 -> cand0 must have 0% top1, 0% top10, 0% cash21!
+    r_pct = score_mlb_contest_torch(lu_pct, cnt_pct, player_draws=d_pct, n_candidates=1, device=device)
+    assert float(r_pct.top1_pct[0]) == 0.0
+    assert float(r_pct.top10_pct[0]) == 0.0
+    assert float(r_pct.cash21_pct[0]) == 0.0

@@ -390,7 +390,7 @@ def run_canonical_mlb_slate(
     n_cand = len(pool.lineups)
 
     # 3. VECTORIZED FIELD + RTX 5070 4-REGIME GPU ENSEMBLE + 10K OOS GATE
-    # Choose primary field tier from template book (default quarter_150)
+    # Choose primary large-field tier from template book (default quarter_150)
     primary_tier = buckets[0].sleeve_tier if buckets else "quarter_150"
     field_res = generate_mlb_field_fast(
         elig_df,
@@ -399,6 +399,27 @@ def run_canonical_mlb_slate(
         tier=primary_tier,
         seed=seed,
     )
+    # Build dedicated sharp-tier opponent fields (N=1,500-5,000) for small_mid_gpp and se_20max
+    # rather than scoring them against a 50k Nickel field.
+    sm_field = generate_mlb_field_fast(
+        elig_df,
+        candidate_lineups_idx=None,
+        field_size=min(4_000, max(1_500, int(field_size))),
+        tier="small_mid_gpp",
+        seed=seed + 101,
+    )
+    se_field = generate_mlb_field_fast(
+        elig_df,
+        candidate_lineups_idx=None,
+        field_size=min(2_000, max(1_500, int(field_size))),
+        tier="se_20max",
+        seed=seed + 202,
+    )
+    tier_opp_fields = {
+        "small_mid_gpp": (sm_field.all_lineups_idx, sm_field.field_counts),
+        "se_20max": (se_field.all_lineups_idx, se_field.field_counts),
+    }
+
     raw_specs = build_mlb_game_specs(elig_df, proj_col="proj_fd_mean")
     mkt_specs = build_mlb_game_specs(elig_df, proj_col="proj_market_anchored")
     iters_per_regime = max(500, int(total_draws) // 4)
@@ -414,6 +435,8 @@ def run_canonical_mlb_slate(
         iters_per_regime=iters_per_regime,
         oos_iters=int(oos_draws),
         retain_draws_per_regime=retain_per_reg,
+        tier_opponent_fields=tier_opp_fields,
+        player_projections=pd.to_numeric(elig_df["proj_market_anchored"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64),
         device=device,
         base_seed=seed * 100,
     )
